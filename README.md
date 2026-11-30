@@ -72,82 +72,119 @@ The tool is **not** a real-time charging controller. It does not communicate wit
 
 ## Main Functions
 
-| Function | Description |
+### Optimization and route feasibility
+
+| Feature | What it provides |
 | :--- | :--- |
-| **MILP optimization** | Uses PuLP and CBC to allocate charging power across buses and time periods under the configured constraints. |
-| **Vehicle circulation processing** | Converts compatible vehicle circulation plans into bus-specific availability windows and trip-energy profiles. |
-| **Electricity price inputs** | SMARD AT with persistent cache by default, explicit aWATTar selection, 15/30/60-minute averaging, configurable fees/taxes and flat-rate runs. |
-| **Bus-level constraints** | Represents battery capacity, state of charge, charging efficiency, maximum charging power, scheduled energy consumption, and readiness requirements. |
-| **Charging locations** | Per-site connector counts, charger ratings, aggregate charging limits, grid limits and switching windows; buses can arrive and connect to a free socket during a switching lock. |
-| **PV and BESS scenarios** | Baseline, PV, BESS and PV+BESS scenarios, including independent Daily Cyclic analysis with cached historical weather and hard daily BESS energy equality. |
-| **Long-term analysis** | Flexible chunk simulation or independent Daily Cyclic jobs, bounded parallelism, cancellation, configurable solver time limits and retained partial results. |
-| **Result visualization** | Charging, SoC, costs and source flows; daily energy mix in absolute kWh, synchronized zoom and source visibility controls. Diagnostic cards are grouped in a collapsed Analysis details & checks panel. |
-| **Scenario comparison** | Compares reference and optimized configurations using common operational input data. |
-| **Data export** | Background ZIP/CSV exports with progress and cancellation; complete analysis evidence and long-term Route Summary CSV. PDF reporting is currently disabled. |
+| **MILP smart charging** | PuLP/CBC schedules charging power under the configured operational and infrastructure constraints. |
+| **Route energy checks** | Distinguishes timetable feasibility from feasibility including Start SoC = End SoC; identifies trip-energy and final-energy shortfalls under the current assumptions. |
+| **Battery and SoC policies** | Battery capacity, efficiency, initial/final energy, operating SoC limits and readiness requirements. |
+| **SoC-dependent charging power** | Optional configurable percentage bands relative to the available charger power, with bus and location limits still enforced. |
+| **Run controls** | Configurable solver time limits, live backend status, cancellation and retained partial long-term results. |
+
+### Timetables and charging infrastructure
+
+| Feature | What it provides |
+| :--- | :--- |
+| **Vehicle circulation import** | Compatible Excel timetables become bus-specific availability windows and trip-energy profiles, with worksheet/day filters and vehicle-group settings. |
+| **Multiple charging locations** | Independent site grid limits, connector counts, charger ratings and aggregate charging-power limits. |
+| **Switching restrictions** | No-switch windows preserve parked connections; arrivals may use a free socket and timetable departures remain possible. |
+| **Optional charging trips** | The solver can select charging detours during timetable breaks, accounting for travel time, distance, energy and shared infrastructure. |
+| **Route exclusions and diagnostics** | Explicit exclusions retain their cause: energetic proof, missing charging availability or manual exclusion. |
+
+### Prices, local generation and storage
+
+| Feature | What it provides |
+| :--- | :--- |
+| **Austrian market prices** | SMARD AT with persistent cache by default; aWATTar as an explicit alternative and optional Energy-Charts access for remaining historical gaps. |
+| **Price averaging and components** | Selectable 15/30/60-minute averaging plus configurable procurement fees, taxes and VAT. |
+| **Flat-rate analysis** | A fixed EUR/kWh price in every time slot while all operating constraints remain active. |
+| **Additional arrival comparison** | Optional flat-rate valuation alongside the existing charge-on-arrival comparison in market-price runs. |
+| **PV and stationary BESS** | Baseline, PV, BESS and combined PV+BESS scenarios, including curtailment and storage operation. PV/BESS are assigned to one energy site. |
+| **Historical weather cache** | Explicit ERA5 or ECMWF IFS selection through Open-Meteo, reusable raw weather and traceable Daily Cyclic PV profiles. |
+
+### Long-term analysis, results and export
+
+| Feature | What it provides |
+| :--- | :--- |
+| **Flexible simulation** | Sequential chunks with inherited bus energy and connector states. |
+| **Daily Cyclic simulation** | Repeated daily timetable with daily bus/BESS energy equality, up to four independent day jobs after verification, and clearly marked incomplete dates. |
+| **Interactive results** | Charging profiles, SoC trajectories, prices, costs and source flows; absolute-kWh daily energy mix with source visibility and synchronized zoom. |
+| **Grouped model information** | Collapsed **Analysis details & checks** group containing individual diagnostic cards and comparison limitations. |
+| **Complete analysis package** | Background ZIP/CSV export of saved results, settings, exact requests and evidence, with progress and cancellation. |
+| **Long-term route summary** | Excel-compatible route CSV with distance, vehicle group, feasibility, energy and charging locations. PDF reporting is currently disabled. |
 
 ---
 
 ## Simulation Modes and Current Limits
 
-| Mode | Behavior |
+### Choose a simulation mode
+
+| | Short-Term | Long-Term / Flexible | Long-Term / Daily Cyclic |
+| :--- | :--- | :--- | :--- |
+| **Calculation** | One configured horizon | Sequential chunks | One complete 24-hour solve per supported historical date |
+| **Scenarios** | Baseline, PV, BESS, PV+BESS; comparison options in the UI | Selected scenario | Baseline, PV, BESS or PV+BESS; Compare All is not supported |
+| **Bus boundary** | Daily Start SoC = End SoC for complete cyclic 24-hour runs | Energy and connections inherited by the next chunk | Start SoC = End SoC every day; connector continuity checked |
+| **BESS boundary** | Configured horizon assumptions | Existing Flexible storage behavior | Final energy equals the same configured initial energy every day |
+| **Execution** | One horizon | Chunks run in sequence | Verified reference day, then up to four independent day jobs |
+| **Calendar** | Configured horizon | Configured date range and chunks | Same daily timetable on every date; both endpoints included |
+
+**Daily Cyclic scope:** independent daily solutions are not a global annual optimum. BESS energy is
+not shifted between independent dates. Temperature-dependent BESS derating, overnight optional
+charging visits and calendar-specific weekday/holiday timetables are not supported in this mode.
+
+### Parallel execution and incomplete dates
+
+| Topic | Behavior |
 | :--- | :--- |
-| **Short-Term** | One configured horizon with the selected scenario and operating constraints. Daily Start SoC = End SoC applies to complete cyclic 24-hour runs. |
-| **Long-Term / Flexible** | Sequential chunks carrying bus energy and connection states into the next chunk. This is distinct from independent daily cycling. |
-| **Long-Term / Daily Cyclic** | One complete 24-hour solve per supported historical date, with the same daily timetable. Supports baseline, PV, BESS and PV+BESS; both date endpoints are included. |
-
-Daily Cyclic verifies a reference day before starting up to four concurrent day jobs. The effective
-worker count is limited by the selected count, backend CPU/available RAM, `EDOPT_DAILY_WORKERS`
-and the proof of repeatable necessary midnight connector states. It can fall back to serial execution
-for model continuity even when RAM is available; the reference-day error and measured capacity are
-shown separately. Inactive saved PV/BESS settings do not affect this proof. Solver time limits are
-configured under **Advanced Solver Settings**; changing worker count does not shorten a solve.
-Running optimizations can be cancelled.
-
-Each Daily Cyclic day enforces bus Start SoC = End SoC. When BESS is active, its final energy also
-equals its configured initial energy every day; no stationary-storage energy is carried between
-independent dates. Temperature-dependent BESS derating is currently blocked in this mode.
-Compare All, overnight optional charging visits and calendar-specific weekday/holiday timetable
-changes are not supported in Daily Cyclic. Independent daily solutions are not a global annual optimum.
-
-Europe/Vienna daylight-saving transition days (23/25 hours) are skipped and marked. Other failed
-dates retain their individual reasons while the remaining dates continue. Completed partial results
-open in Results; excluded dates contribute to no cost, energy, peak or comparison totals, and missing
-results are never replaced by zeros or extrapolated to a full year. An optional post-run retry targets
-remaining historical-input gaps; it does not silently relax infeasible solver constraints.
+| **Worker limit** | Minimum of the selected count, backend CPU/RAM capacity and `EDOPT_DAILY_WORKERS`, capped at four. |
+| **Reference day** | Must prove repeatable necessary midnight connector states before independent jobs start. |
+| **Serial fallback** | May be necessary for model continuity even with free RAM. The actual reference-day error and measured capacity are shown separately; inactive saved PV/BESS settings do not affect the proof. |
+| **Solver timeout** | Configured under **Advanced Solver Settings**. More workers do not shorten an individual solve. Running optimization can be cancelled. |
+| **DST dates** | Europe/Vienna 23/25-hour transition days are skipped and clearly marked. |
+| **Failed dates** | Each retains its reason; remaining dates continue. Completed partial results open in Results. |
+| **Totals and comparisons** | Only completed dates contribute to costs, energy, peaks and comparisons. No zero replacements or extrapolation to a full year. |
+| **Optional retry** | Targets remaining historical-input gaps after the first pass; does not relax infeasible solver constraints. |
 
 ### Prices and flat-rate comparisons
 
-The selected market source applies across simulation modes. SMARD AT is the default; aWATTar is
-an explicit alternative. Energy-Charts can be enabled for remaining historical gaps in the SMARD
-access path. Original source intervals and provenance are retained. A selectable 15/30/60-minute
-window forms duration-weighted spot-price averages; it does not change the solver time step or
-cached original prices. Incomplete coverage remains visible, with no repeated-day replacement.
-Future day-ahead prices may not yet be published.
-
-**Use flat rate for the main analysis** applies the entered EUR/kWh price to every time slot,
-with existing fees and taxes added. It requires no market-price download; all operating constraints
-remain active, and charging times may be non-unique. Alternatively, a market-price run can add a
-separate flat-rate valuation of the existing charge-on-arrival schedule. This retains the original
-arrival comparison; the extra comparison is disabled for a flat-rate main run. An arrival reference
-that violates operating conditions is explicitly non-comparable.
+| Setting | Behavior |
+| :--- | :--- |
+| **Market source** | Applies across simulation modes. SMARD AT is the default; aWATTar is an explicit alternative. |
+| **Remaining historical gaps** | Energy-Charts can be enabled in the SMARD access path. Original source intervals and provenance are retained. |
+| **Averaging window** | Duration-weighted 15/30/60-minute spot-price averages. Solver time step and cached original prices are unchanged. |
+| **Availability** | Incomplete coverage remains visible. Future day-ahead prices may not yet be published; no repeated-day replacement is generated. |
+| **Flat-rate main analysis** | Enter EUR/kWh; existing fees and taxes are added. Every time slot uses the same price and no market-price download is required. All operating constraints remain active; charging times may be non-unique. |
+| **Additional flat-rate comparison** | A market-price run can separately value the existing charge-on-arrival schedule at a flat rate, retaining the original arrival comparison. Disabled for flat-rate main runs. |
+| **Invalid arrival reference** | Explicitly non-comparable when the reference schedule violates operating conditions. |
 
 ### Historical weather and PV/BESS
 
-Daily PV uses a persistent Open-Meteo Archive cache. Select **ERA5** (default, approximately five
-days archive delay) or **ECMWF IFS** (archive from 2017 with more recent coverage), then use
-**Check weather coverage** or **Load missing weather**. Runs also prepare missing data automatically.
-The UI distinguishes cached dates, loading, incomplete dates, archive cutoffs and provider errors.
-A current/recent day can still lack hourly observations. Models have separate cache identities;
-there is no automatic model mixing or fabricated replacement irradiance.
+Both weather models are accessed through **Open-Meteo Archive**. Select a model, check its coverage
+or load missing data. Runs also prepare missing weather automatically.
 
-The Daily Cyclic PV model is an explicit horizontal-irradiance approximation:
-`PV kW = installed kWp × irradiance W/m² / 1000 × performance ratio` (default ratio 0.85).
-It does not model orientation, shading or cell temperature, and does not normalize output to the
-selected period's peak. Raw irradiance/temperature can be reused after changing PV capacity;
-each request records source/model, timestamps, units and snapshot evidence. Existing Short-Term
-and Flexible PV generation paths are unchanged. See [Daily Cyclic energy details](docs/daily-cyclic-energy.md).
+| Weather model | Coverage / freshness | Cache behavior |
+| :--- | :--- | :--- |
+| **ERA5 — default** | Reanalysis with approximately five days archive delay | Cached separately by model and location |
+| **ECMWF IFS** | Historical model archive from 2017, with more recent coverage | Requires its own preparation; existing ERA5 data remains reusable |
 
-### Cache persistence and exports
+- **Transparent availability:** the UI distinguishes cached dates, loading, incomplete dates, archive cutoffs and provider errors. Current/recent days may still lack hourly observations.
+- **No implicit substitution:** no automatic model mixing or fabricated replacement irradiance.
+- **One energy site:** PV and stationary BESS supply only their assigned charging location; they cannot supply other sites.
+- **Reproducible Daily PV:** raw irradiance/temperature is reusable after changing PV capacity. Daily requests record source/model, timestamps, units and snapshot evidence.
+
+The Daily Cyclic PV approximation is:
+
+```text
+PV kW = installed kWp × irradiance W/m² / 1000 × performance ratio
+```
+
+The performance ratio defaults to **0.85**. This horizontal-irradiance model does not represent
+orientation, shading or cell temperature and does not normalize output to the selected period's
+peak. Existing Short-Term and Flexible PV generation paths are unchanged.
+
+<details>
+<summary><strong>Cache paths, persistence and deployment</strong></summary>
 
 | Setting | Default / purpose |
 | :--- | :--- |
@@ -155,24 +192,41 @@ and Flexible PV generation paths are unchanged. See [Daily Cyclic energy details
 | `EDOPT_WEATHER_CACHE_PATH` | `backend/data/historical_weather.sqlite3`; persistent raw weather per location/model. |
 | `EDOPT_DAILY_WORKERS` | Backend worker ceiling, capped at four and reduced by measured resource capacity. |
 
-The root `data/` directory is reserved for local operational inputs and analysis exports and is
-excluded from Git. These files are not required to start the application. The separate
-`backend/data/` directory contains generated caches and is also excluded from Git.
+- **Local data:** root `data/` holds operational inputs and exports; these are not needed to start the application and are excluded from Git.
+- **Generated caches:** `backend/data/` is also excluded from Git. Local caches are reused after restart.
+- **Deployment:** set cache paths to files on a persistent mounted volume. Deployment persistence cannot be inferred automatically.
+- **Cancellation:** a shared preparation job may finish in the background after a user stops waiting.
 
-For deployments, set cache paths to files on a persistent mounted volume. Local caches are reused
-after restart; deployment persistence cannot be inferred automatically. Shared preparation may finish
-in the background when a user cancels waiting.
+</details>
 
-The **Complete Analysis Package** ZIP includes saved results, settings, exact archived requests,
-input evidence and detailed CSV tables. Daily runs also include historical weather evidence and
-BESS start/end checks. Exports run in a browser worker to keep the page responsive.
+### Export formats
 
-**Route Summary CSV**, available on Results and Export for long-term analyses, is Excel-compatible
-and includes route ID, vehicle group, scheduled diesel-equivalent distance, electric distance including
-chosen charging detours, electrical feasibility, grid energy, semicolon-separated charging sites and
-an energy-source explanation. PV/BESS assignments are documented allocations, not per-bus metering.
-Only evaluated days contribute; year-labelled columns do not imply extrapolation of missing dates.
-The Results PDF button is currently disabled.
+| Export | Contents / availability |
+| :--- | :--- |
+| **Complete Analysis Package — ZIP** | Saved results, settings, exact archived requests, input evidence and detailed CSV tables. Daily runs also include historical weather and BESS start/end checks. |
+| **Route Summary — CSV** | Available on Results and Export for long-term analyses; Excel-compatible, with the fields below. |
+| **PDF report** | Currently disabled. |
+
+**Route Summary columns:** route ID · vehicle group · scheduled diesel-equivalent distance · electric
+distance including selected charging detours · electrical feasibility · grid energy · semicolon-separated
+charging sites · energy-source explanation.
+
+Exports run in a browser worker to keep the page responsive, with progress and cancellation.
+PV/BESS assignments in route summaries are documented allocations, not per-bus metering. Only
+evaluated days contribute; year-labelled columns do not imply extrapolation of missing dates.
+
+### Detailed documentation
+
+| Topic | Reference |
+| :--- | :--- |
+| Daily PV/BESS, weather provenance and boundaries | [Daily Cyclic energy](docs/daily-cyclic-energy.md) |
+| Day workers and midnight checks | [Daily Cyclic parallelization](docs/daily-cyclic-parallelization.md) |
+| Price sources, cache and coverage | [Historical price cache](docs/historical-price-cache.md) |
+| Fixed prices and arrival comparisons | [Flat-rate analysis](docs/flat-rate-analysis.md) |
+| Route feasibility and exclusion causes | [Route validation](docs/route-validation.md) |
+| Switching locks and arrivals | [Charging lock arrivals](docs/charging-lock-arrivals.md) |
+| Route-level long-term accounting | [Long-term route summary](docs/long-term-route-summary.md) |
+| Export responsiveness and cancellation | [Background export](docs/background-export.md) |
 
 ---
 
@@ -310,128 +364,159 @@ eDOPT/
 
 ## Data Availability and Reproducibility
 
-### Importing other timetables and configuring charging locations
+### Timetable import and synchronization
 
-The import screen supports worksheet selection and operating-day labels. For a sheet named
-`Mo-Do Schule`, all operating-day labels are selected by default. The import summary states
-how many source rows were retained or excluded. Times such as `00:19[+1]` retain their day
-offset; malformed times produce an error instead of silently removing a trip.
+1. **Choose a worksheet and operating days.** The import summary reports retained/excluded rows. For `Mo-Do Schule`, all operating-day labels are selected by default.
+2. **Configure vehicle types and locations.** A preprocessing preview is optional; vehicle specifications are editable immediately after upload.
+3. **Select Continue to Settings.** The current Excel source is processed with all current settings, returned bus profiles are applied, and optimization settings open. There is no separate timetable-apply step.
+4. **Review errors before continuing.** Processing errors keep the input screen open with an explanation. Malformed times cause an error; a notation such as `00:19[+1]` retains its day offset.
 
-**Continue to Settings** processes the current Excel source with all current import, vehicle
-and location settings, applies the returned bus profiles and then opens optimization settings.
-There is no separate timetable-apply step. Errors keep the input screen open with an explanatory
-message. The Excel source is retained locally in browser storage so that editing locations or
-vehicle specifications later also regenerates the profiles, including after a page reload.
-Projects imported before source-file caching may need the original Excel file uploaded once.
-Vehicle specifications can be configured immediately after upload without generating a preview.
-Price assumptions are stored as edited; fetching prices applies them automatically, and a newly
-selected market date is synchronized on Continue if it has not yet been applied.
+| Persistence / synchronization | Behavior |
+| :--- | :--- |
+| **Original Excel source** | Retained locally in browser storage so location/vehicle edits regenerate profiles, including after reload. Projects predating source caching may require one re-upload. |
+| **Price assumptions** | Saved as edited and applied when fetching prices. A newly selected market date is synchronized on Continue if not already applied. |
+| **Timetable reprocessing** | Uses current mappings and specifications, and clears prior route exclusions so corrected routes are reconsidered. |
 
-After **Run Check**, route diagnostics distinguish an energetically feasible timetable from one
-that also satisfies Start SoC = End SoC. `BUS_ENERGY_INFEASIBLE` is a proof only under the
-current model assumptions, with a concrete reason such as an unreachable trip minimum or final
-energy target. Small deficits use numerical tolerances without hiding genuine shortfalls.
-`NO_CHARGING_AVAILABILITY` is a warning that may indicate a missing site assignment; it is not
-by itself proof that a route is undrivable. The optimistic per-route check does not prove joint
-fleet feasibility under shared connectors and switching rules.
+<details>
+<summary><strong>Distance conventions and vehicle-group overrides</strong></summary>
 
-Routes can be excluded explicitly where offered. Results retain exclusion causes: energetic proof,
-missing charging availability or manual exclusion. Unrelated errors still block optimization, and at
-least one route must remain. Imported routes and their settings are retained; reprocessing the
-timetable clears exclusions so corrected routes are reconsidered.
+Select the distance convention explicitly and check it against the source export.
 
-Select the distance convention explicitly. **Previous detection** retains the original Wels
-interpretation. **Metres** and **kilometres** interpret all unlabelled values in the chosen unit.
-**Mixed export** interprets fractional values as kilometres and integer values below a configurable
-threshold as kilometres; integers at or above the threshold are metres. With threshold 50,
-`21` means 21 km, `94` means 94 m, and `86.16` means 86.16 km. Explicit `m`/`km` suffixes take
-precedence in the explicit modes. Check this convention against the source export. Optional
-vehicle-type overrides apply a single configured vehicle type to every trip of an Umlauf.
-The optional first-type checkbox uses only the part before the first slash in each source
-vehicle-type label: `NGB/RB12` becomes `NGB`. Consumption and battery specifications
-are looked up using the resulting type. Explicit per-Umlauf selections take precedence
-over this checkbox and retain their selected label.
+| Mode | Interpretation |
+| :--- | :--- |
+| **Previous detection** | Original Wels interpretation. |
+| **Metres / kilometres** | All unlabelled values use the selected unit. |
+| **Mixed export** | Fractional values and integers below the configured threshold are kilometres; integers at/above it are metres. |
+
+With threshold **50**, `21` means **21 km**, `94` means **94 m**, and `86.16` means **86.16 km**.
+Explicit `m`/`km` suffixes take precedence in the explicit modes.
+
+- **Vehicle-type override:** applies one configured type to every trip of an Umlauf.
+- **First-type option:** takes the label before the first slash (`NGB/RB12` → `NGB`); consumption and battery specifications use that resulting type.
+- **Explicit per-Umlauf choice:** takes precedence over the first-type option and retains its selected label.
+
+</details>
+
+### Route validation and exclusions
+
+**Run Check** distinguishes an energetically feasible timetable from one that also satisfies
+**Start SoC = End SoC**. Passing an optimistic individual-route check does not prove fleet feasibility
+under shared connectors and switching rules.
+
+| Diagnostic / action | Interpretation |
+| :--- | :--- |
+| **`BUS_ENERGY_INFEASIBLE`** | Energetic proof only under current model assumptions, with a specific trip-minimum or final-energy shortfall. Numerical tolerances handle small deficits without hiding genuine infeasibility. |
+| **`NO_CHARGING_AVAILABILITY`** | Warning; may indicate a missing charging-site assignment. Alone, it does not prove a route is undrivable. |
+| **Explicit exclusion** | Offered where applicable; records energetic proof, missing availability or manual exclusion as the cause. |
+| **Remaining fleet** | Unrelated errors still block optimization; at least one route must remain included. Imported routes and their settings are retained. |
 
 ### Optional charging trips during timetable breaks
 
-An optional workbook sheet **Mapping Lademöglichkeiten** is read automatically during
-upload. Its required columns are `Haltestelle`, `Ladestandort`, `Hinweg`, and `Rückweg`.
-Travel times are minutes (for example `15 min`). Optional `Hinweg (km)` and `Rückweg (km)`
-columns supply distances; otherwise enter them in **Ladeorte & Sperrzeiten → Zusätzliche
-Lademöglichkeiten mit Hin- und Rückfahrt**. Missing distances remain missing and the affected
-connections are skipped with an explanation. A zero-minute link defaults to zero kilometres.
-The source workbook is not edited.
+The solver can choose charging detours within actual pauses between fixed movements. Original route
+movements and their energy remain unchanged. New workbooks start with optional trips **disabled**.
 
-Enable optional trips and link each destination to an existing physical charging site.
-Zero-minute mappings to depot A/E nodes can suggest that site automatically; shared
-destinations share the same connector, power and grid limits. Stop nodes, site assignment,
-outbound/return times and distances are editable. Global minimum charging time, buffer per
-direction, minimum net battery-energy gain and minimum power during counted charging slots
-are configurable. Minimum time and buffer can also be overridden per connection. Optional
-allowed transfer windows restrict driving; an empty list permits driving throughout the day.
-New workbooks start with this feature disabled.
+<details>
+<summary><strong>Mapping worksheet and connection configuration</strong></summary>
 
-Continue to Settings regenerates optional visits from actual gaps between fixed movements.
-The solver chooses whether to visit and when to depart and return, allows at most one
-destination per pause, and includes both travel legs in the battery equations only when
-selected. Original route movements and their energy remain unchanged. Both driving legs and
-the configured minimum charging duration must fit in the pause. Durations are rounded up and
-pause boundaries inward to the chosen time grid. Minimum charging time counts only slots at
-or above the configured minimum power; the configured net gain is after travel consumption
-and charging losses. A bus must already have enough energy to reach the charger.
+The optional **Mapping Lademöglichkeiten** worksheet is read automatically during upload. The source
+workbook is not edited.
 
-While travelling it cannot charge or occupy its original connector. Site switching locks and
-arrival permissions also apply to optional visits; optional departures cannot bypass a lock.
-Results and Excel/JSON exports show chosen departures, charger arrival, return, extra distance
-and travel energy. Single-run audit inputs include realized transfer energy and trips while
-retaining original inputs for the charge-on-arrival comparison, which does not use optional
-trips. In non-cyclic long-term chunks, optional trips must finish inside the chunk: cross-chunk
-visits are omitted rather than creating unfinished travel or losing energy. Choose a longer
-continuous chunk to consider a break spanning midnight. Cyclic single-day runs support
-overnight visits across the repeating-day boundary.
+| Column / input | Meaning |
+| :--- | :--- |
+| `Haltestelle`, `Ladestandort` | Required stop and charging destination. |
+| `Hinweg`, `Rückweg` | Required outward/return travel times in minutes, e.g. `15 min`. |
+| `Hinweg (km)`, `Rückweg (km)` | Optional distance columns; otherwise enter distances under **Ladeorte & Sperrzeiten → Zusätzliche Lademöglichkeiten mit Hin- und Rückfahrt**. |
+| **Missing distance** | Remains missing; affected connections are skipped with an explanation. A zero-minute link defaults to zero kilometres. |
 
-Under **Ladeorte & Sperrzeiten**, enable separate charging locations. Import the suggested A/E
-node pairs or add locations manually, then assign all timetable nodes representing each physical
-site. These are candidate sites, not evidence of installed charging infrastructure.
-Use **Ausgewählte A/E-Knoten übernehmen** to transfer only the A/E nodes selected in the
-Umlaufplan pill selector. Existing locations retain their capacities and switching windows;
-missing nodes are added to the matching location without creating duplicate assignments.
-Enter the actual
-number of connectors, power per connector, aggregate charging power and grid limit at each site.
-With separate locations enabled, each site uses its own grid, aggregate-power and connector
-limits. Legacy global limits apply to the single-site mode, not as an additional multi-site cap. Continue automatically regenerates
-the timetable after changes to node mappings. Intermediate stops can also be used without A/E trip markers.
+1. Enable optional trips and link each destination to an existing physical charging site.
+2. Review suggested assignments: zero-minute mappings to depot A/E nodes can suggest a site automatically. Shared destinations use the same connector, power and grid limits.
+3. Edit stop nodes, site assignments, outward/return times and distances as needed.
+4. Set minimum charging time, buffer per direction, minimum net battery-energy gain and minimum power during counted slots. Minimum time and buffer can also be overridden per connection.
+5. Optionally restrict transfer windows; an empty window list allows driving throughout the day.
 
-Charging is allowed only in full time slots contained in a stay, with no driving overlap. Physical
-presence includes partial boundary slots so that a socket cannot be reassigned before departure.
-Every positive-duration movement, including type B, blocks charging. Arrivals after midnight are
-included in repeated operating-day profiles. This is a repeated timetable, not a calendar-aware
-selection of different Monday/Tuesday timetables or public holidays.
+</details>
 
-Each location supports multiple daily **no-switch windows**, including windows crossing midnight.
-Equal start/end times block switching all day. During a window, a parked connected bus keeps its
-connector even at zero charging power. Depending on the configured lock charging mode, power
-remains optimized or is allocated as evenly as possible across chargeable buses within the
-configured power/SoC limits. Timetable departures are always permitted. A newly arriving bus can
-connect to a free connector during a lock; it cannot displace another parked vehicle or manually
-disconnect before the lock ends. Lock boundaries within a time slot
-are treated conservatively by blocking switching for that slot. Connector identity within a site is
-interchangeable: connectors at one site share the same configured power rating.
+<details>
+<summary><strong>Detour feasibility, accounting and horizon boundaries</strong></summary>
 
-For repeated complete-day horizons, overnight connections remain consistent across the horizon
-boundary. Long-term simulation carries connection states, as well as SoC, into the next chunk.
-PV and the stationary BESS must be assigned to one location and cannot supply other sites.
-An infeasible location-constrained MILP is reported as a failure; the legacy heuristic is not used
-because it cannot represent physical connections. The charge-on-arrival comparison uses the same
-site/connection rules and reports unmet operating requirements instead of presenting them as a
-valid cost comparison. Results and Excel exports include site power, grid import and occupied
-connectors, bus connection schedules, and site settings.
+| Rule | Model behavior |
+| :--- | :--- |
+| **Visit generation** | Continue to Settings regenerates candidates from gaps between fixed movements. |
+| **Selection** | Solver chooses whether to visit and when to depart/return; at most one destination per pause. |
+| **Pause fit** | Both travel legs and minimum charging duration must fit. Durations round up, pause boundaries inward to the time grid. |
+| **Energy** | Both legs count only when selected. The bus must already have enough energy to reach the charger; net gain is after travel consumption and charging losses. |
+| **Counted charging time** | Only slots at/above the configured minimum power count toward minimum charging duration. |
+| **During travel** | No charging and no occupation of the original connector. |
+| **Switching locks** | Site locks and arrival rules apply; optional departures cannot bypass a lock. |
+| **Reference comparison** | Charge-on-arrival does not use optional trips. Single-run audit inputs record realized transfer energy/trips while retaining original reference inputs. |
+| **Non-cyclic chunks** | Visits must finish within the chunk. Cross-chunk visits are omitted rather than leaving unfinished travel or losing energy; choose a longer continuous chunk for midnight-spanning breaks. |
+| **Cyclic single-day horizons** | Can support overnight visits across the repeating boundary; **Daily Cyclic long-term analysis currently excludes overnight optional visits**. |
+| **Result evidence** | Results and Excel/JSON exports show chosen departures, charger arrival, return, extra distance and travel energy. |
 
-Run focused checks for the changed feature rather than the full suite by default. For Daily
-PV/BESS: in `backend`, set `PYTHONPATH=.;tests` in PowerShell and run
-`.venv\Scripts\python.exe -m unittest test_historical_weather test_daily_energy`; in `frontend`,
-run `node --test tests/dailyEnergy.test.mjs tests/dailyParallel.test.mjs`. Build the UI with
-`npm run build`. Other regression modules are in `backend/tests` and `frontend/tests`.
+</details>
+
+### Charging sites, presence and switching windows
+
+1. Enable separate locations under **Ladeorte & Sperrzeiten**.
+2. Import suggested A/E node pairs or add sites manually, then assign every timetable node belonging to each physical site. Suggestions are candidates, not evidence of installed infrastructure.
+3. Use **Ausgewählte A/E-Knoten übernehmen** to transfer only nodes selected in the Umlaufplan selector. Existing capacities/windows remain; missing nodes join matching sites without duplicates.
+4. Enter actual connector counts, per-connector power, aggregate charging power and grid limits. Intermediate stops do not require A/E trip markers.
+5. Continue to Settings regenerates the timetable after mapping changes.
+
+| Infrastructure rule | Behavior |
+| :--- | :--- |
+| **Site limits** | Each separate location uses its own grid, aggregate-power and connector limits. Legacy global limits apply to single-site mode, not as an additional multi-site cap. |
+| **Charging availability** | Only full slots within a stay, without driving overlap. Every positive-duration movement, including type B, blocks charging. |
+| **Physical presence** | Includes partial boundary slots, preventing socket reassignment before departure. |
+| **Repeated timetable** | Includes arrivals after midnight; does not select different Monday/Tuesday or public-holiday timetables. |
+| **Energy-site assignment** | PV and stationary BESS belong to one location and cannot supply other sites. |
+| **Infeasible site model** | Reported as failure; no legacy heuristic fallback, because it cannot represent physical connections. |
+| **Charge-on-arrival** | Uses the same site/connection rules. Unmet operating requirements invalidate the cost comparison. |
+| **Export evidence** | Site power, grid import, occupied connectors, bus connection schedules and site settings appear in Results and Excel exports. |
+
+<details>
+<summary><strong>No-switch windows and midnight connection continuity</strong></summary>
+
+| Situation | Behavior |
+| :--- | :--- |
+| **Window definition** | Multiple daily windows, including midnight-spanning windows; equal start/end blocks switching all day. |
+| **Parked connected bus** | Keeps its connector even at zero charging power. |
+| **Power allocation** | Depending on configured lock mode, power remains optimized or is distributed as evenly as possible across chargeable buses within configured power/SoC limits. |
+| **New arrival** | May connect to a free socket; cannot displace another parked bus or manually disconnect before the lock ends. |
+| **Timetable departure** | Always permitted. |
+| **Boundary within a slot** | Switching is conservatively blocked for that slot. |
+| **Connector identity** | Interchangeable within a site; connectors at one site share the same power rating. |
+| **Repeated full-day horizon** | Overnight connections remain consistent across the horizon boundary. |
+| **Sequential long-term chunks** | Carry connection states and bus SoC into the next chunk. |
+
+</details>
+
+### Focused verification
+
+Use the checks relevant to a changed feature rather than running every regression module by default.
+
+<details>
+<summary><strong>Daily PV/BESS checks and frontend build commands</strong></summary>
+
+From `backend`, using PowerShell:
+
+```powershell
+$env:PYTHONPATH='.;tests'
+.venv\Scripts\python.exe -m unittest test_historical_weather test_daily_energy
+```
+
+From `frontend`:
+
+```bash
+node --test tests/dailyEnergy.test.mjs tests/dailyParallel.test.mjs
+npm run build
+```
+
+Other regression modules are in `backend/tests` and `frontend/tests`.
+
+</details>
+
+---
 
 ## Source Data
 
