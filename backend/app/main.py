@@ -1,12 +1,61 @@
+from .services.historical_weather import HistoricalWeather,WeatherPreparationJobs
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from .models import OptimizationInputs, OptimizationResult
 from .services.optimization import run_optimization
-from .services.price_service import PriceService, AWattarProvider
-from .utils.excel_processor import process_umlauf_excel
+from .services.price_service import PriceService, AWattarProvider, historical_calendar, historical_calendar_exclusions
+from .services.historical_prices import HistoricalPrices,PricePreparationJobs
+from .services.historical_price_store import PriceDataError,announce_price_store
+from .services.market_prices import selected_market_prices
+from .utils.excel_processor import process_umlauf_excel, scan_umlauf_excel
+from .services.charging_sites import validate_sites
+from .services.feasibility import energy_feasibility_issues
+from .services.soc_policy import policy_active
+from .services.opportunity_charging import possible_availability
 from fastapi import UploadFile, File, Form
+from datetime import datetime, timezone
+from importlib.metadata import version, PackageNotFoundError
+import platform
 
 app = FastAPI(title="eDOPT Optimization API")
+from .services.optimization_progress import OptimizationJobs
+optimization_jobs = OptimizationJobs()
+price_jobs = PricePreparationJobs()
+weather_jobs = WeatherPreparationJobs()
+
+
+@app.on_event('startup')
+def price_cache_startup():
+    announce_price_store()
+
+
+@app.get('/api/optimize/capabilities')
+def optimization_capabilities():
+    return optimization_jobs.capabilities()
+
+
+@app.post('/api/optimize/jobs', status_code=202)
+def start_optimization_job(inputs: OptimizationInputs):
+    try:
+        return {'job_id':optimization_jobs.submit(inputs)}
+    except RuntimeError as error:
+        raise HTTPException(status_code=429,detail=str(error))
+
+
+@app.get('/api/optimize/jobs/{job_id}')
+def optimization_job_status(job_id: str):
+    try:
+        return optimization_jobs.get(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404,detail='Optimization job is unavailable. The backend may have restarted or the report expired. No new run was started automatically.')
+
+
+@app.post('/api/optimize/jobs/{job_id}/cancel')
+def cancel_optimization_job(job_id: str):
+    try:
+        return optimization_jobs.cancel(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404,detail='Optimization job is unavailable. Cancellation could not be confirmed.')
 
 # Configure CORS for local development
 from pydantic import BaseModel
@@ -19,6 +68,9 @@ class HistoricalContextRequest(BaseModel):
     longitude: float
     pv_capacity_kw: float
     resolution_min: int = 15
+    price_source: str = 'smard'
+    price_window_minutes: int = 15
+    flat_rate_eur_kwh: float | None = None
 
 app.add_middleware(
     CORSMiddleware,
@@ -32,6 +84,99 @@ app.add_middleware(
 async def health_check():
     return {"status": "online", "version": "1.1.0-milp"}
 
+
+class WeatherPreparationRequest(BaseModel):
+    model: str = 'era5'
+    first: str
+    last: str
+    latitude: float
+    longitude: float
+    resolution: int = 15
+    need_temperature: bool = False
+    refresh: bool = False
+
+
+@app.post('/api/weather/prepare',status_code=202)
+def prepare_weather(req: WeatherPreparationRequest):
+    try:return {'job_id':weather_jobs.start(req.model_dump())}
+    except PriceDataError as error:raise HTTPException(status_code=400,detail=f'{error.code}: {error}')
+
+
+@app.get('/api/weather/prepare/{job_id}')
+def weather_job_status(job_id: str):
+    try:return weather_jobs.get(job_id)
+    except KeyError:raise HTTPException(status_code=404,detail='Unknown weather preparation job.')
+
+
+@app.get('/api/weather/coverage')
+def weather_coverage(first: str,last: str,latitude: float,longitude: float,resolution: int=15,need_temperature: bool=False,model: str='era5'):
+    try:return HistoricalWeather().coverage(first,last,latitude,longitude,resolution,need_temperature,model)
+    except (ValueError,TypeError) as error:raise HTTPException(status_code=400,detail=str(error))
+
+
+@app.get('/api/weather/day')
+def weather_day(date: str,latitude: float,longitude: float,resolution: int=15,capacity_kw: float=0,performance_ratio: float=.85,need_temperature: bool=False,model: str='era5'):
+    try:return HistoricalWeather().day(date,latitude,longitude,resolution,capacity_kw,performance_ratio,need_temperature,model)
+    except PriceDataError as error:raise HTTPException(status_code=400,detail=f'{error.code}: {error}')
+    except (ValueError,TypeError) as error:raise HTTPException(status_code=400,detail=str(error))
+
+
+@app.get('/api/prices/historical-calendar')
+def get_historical_calendar(start_date: str,end_date: str,resolution_min: int=15):
+    try:
+        dates=historical_calendar(start_date,end_date,resolution_min)
+        return {'dates':dates,'timezone':'Europe/Vienna','dst_policy':'skip',
+                'excluded_dates':historical_calendar_exclusions(dates)}
+    except ValueError as error:
+        raise HTTPException(status_code=400,detail=str(error))
+
+
+@app.get('/api/prices/historical-day')
+def get_strict_historical_day(date: str,resolution_min: int=15,price_window_minutes: int=15):
+    try:
+        return HistoricalPrices().day(date,resolution_min,price_window_minutes)
+    except PriceDataError as error:
+        raise HTTPException(status_code=400,detail=f'{error.code}: {error}')
+    except (ValueError,KeyError,TypeError) as error:
+        raise HTTPException(status_code=400,detail=str(error))
+
+
+class HistoricalPricePreparation(BaseModel):
+    first: str
+    last: str
+    resolution: int = 15
+    allow_fallback: bool = False
+    refresh: bool = False
+
+
+@app.get('/api/prices/historical-coverage')
+def price_coverage(first: str,last: str,resolution: int=15):
+    try:return HistoricalPrices().coverage(first,last,resolution)
+    except ValueError as error:raise HTTPException(status_code=400,detail=str(error))
+
+
+@app.post('/api/prices/historical-prepare',status_code=202)
+def prepare_prices(options: HistoricalPricePreparation):
+    try:
+        historical_calendar(options.first,options.last,options.resolution)
+        return {'job_id':price_jobs.start(options.model_dump())}
+    except ValueError as error:raise HTTPException(status_code=400,detail=str(error))
+
+
+@app.get('/api/prices/historical-prepare/{job_id}')
+def prepared_prices(job_id: str):
+    try:return price_jobs.get(job_id)
+    except KeyError:raise HTTPException(status_code=404,detail='Price preparation job is unavailable.')
+
+
+@app.post('/api/prices/historical-smard-csv')
+def import_smard_csv(file: UploadFile=File(...),timezone: str=Form(...),refresh: bool=Form(False)):
+    try:
+        content=file.file.read(30*1024*1024+1)
+        if len(content)>30*1024*1024:raise PriceDataError('INVALID_RESPONSE','CSV exceeds the 30 MB import limit.')
+        return HistoricalPrices().import_csv(content,file.filename or 'smard.csv',timezone,refresh)
+    except PriceDataError as error:raise HTTPException(status_code=400,detail=f'{error.code}: {error}')
+
 @app.post("/api/optimize", response_model=OptimizationResult)
 async def optimize_depot(inputs: OptimizationInputs):
     """
@@ -41,57 +186,94 @@ async def optimize_depot(inputs: OptimizationInputs):
         result = await run_optimization(inputs)
         return result
     except Exception as e:
+        if hasattr(e, 'diagnostics'):
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=500, content={'detail': str(e), 'diagnostics': e.diagnostics})
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/data/validate")
-async def validate_inputs(inputs: OptimizationInputs):
+async def validate_inputs(inputs: OptimizationInputs, include_diagnostics: bool = False):
     """
     Validates the input data structure and internal consistency.
     """
+    def response(result):
+        result['route_energy_checks']=route_energy_checks
+        result['energy_check_scope']='Necessary optimistic energy bounds under the current model assumptions. Passing a bound is not a feasible charging-schedule proof.'
+        for issue in result.get('issues', []):
+            prefix = issue.get('message', '').split(':', 1)[0]
+            issue.setdefault('category', 'storage' if prefix == 'BESS' else 'solar' if prefix == 'PV' else 'data')
+            issue.setdefault('code', 'BESS_CONFIGURATION' if prefix == 'BESS' else 'PV_CONFIGURATION' if prefix == 'PV' else 'INPUT_VALIDATION')
+        if include_diagnostics:
+            packages = {}
+            for package in ('fastapi', 'pydantic', 'pandas', 'pulp'):
+                try:
+                    packages[package] = version(package)
+                except PackageNotFoundError:
+                    packages[package] = None
+            result['diagnostics'] = {
+                'checked_at': datetime.now(timezone.utc).isoformat(),
+                'api_version': '1.1.0-milp', 'python_version': platform.python_version(), 'packages': packages,
+                'effective_inputs': inputs.model_dump(mode='json'),
+            }
+        return result
+
     issues = []
+    route_energy_checks=[]
+    sites_valid = True
+    try:
+        validate_sites(inputs)
+    except ValueError as exc:
+        sites_valid = False
+        issues.append({'type': 'ERROR', 'code': 'CHARGING_SITE_CONFIGURATION', 'category': 'infrastructure', 'message': str(exc)})
     num_periods = int((inputs.planning_horizon_hours * 60) / inputs.time_step_minutes)
     
     # Check 1: Price consistency
     if len(inputs.electricity_prices) != num_periods:
         issues.append({
             "type": "ERROR",
+            "code": "PRICE_PROFILE_LENGTH", "category": "data",
             "message": f"Electricity price data length ({len(inputs.electricity_prices)}) does not match expected periods ({num_periods})."
         })
 
     # Check 2: Constraint plausibility
-    if inputs.charger_capacity_kw <= 0:
-        issues.append({"type": "ERROR", "message": "Total charger capacity must be greater than 0."})
-    if inputs.grid_limit_kw <= 0:
-        issues.append({"type": "ERROR", "message": "Grid connection limit must be greater than 0."})
+    if not inputs.charging_sites and inputs.charger_capacity_kw <= 0:
+        issues.append({"type": "ERROR", "code": "CHARGER_CAPACITY_INVALID", "category": "infrastructure", "message": "Total charger capacity must be greater than 0."})
+    if not inputs.charging_sites and inputs.grid_limit_kw <= 0:
+        issues.append({"type": "ERROR", "code": "GRID_LIMIT_INVALID", "category": "infrastructure", "message": "Grid connection limit must be greater than 0."})
 
     # Check 3: Bus data validation
     bus_ids = set()
     for bus in inputs.buses:
         # Check for duplicated IDs
         if bus.id in bus_ids:
-            issues.append({"type": "ERROR", "message": f"Duplicate Bus/Umlauf ID found: {bus.id}"})
+            issues.append({"type": "ERROR", "code": "DUPLICATE_ROUTE_ID", "category": "data", "bus_id": bus.id, "message": f"Duplicate route ID found: {bus.id}"})
         bus_ids.add(bus.id)
 
         # Efficiency check
         if not (0 < bus.efficiency <= 1.0):
-            issues.append({"type": "ERROR", "message": f"Bus {bus.id}: Efficiency must be between 0 and 1 (current: {bus.efficiency})"})
+            issues.append({"type": "ERROR", "code": "BUS_EFFICIENCY_INVALID", "category": "vehicle", "bus_id": bus.id, "message": f"Bus {bus.id}: Efficiency must be between 0 and 1 (current: {bus.efficiency})"})
 
         # Power vs Capacity check
-        if bus.max_power_kw > inputs.charger_capacity_kw:
-            issues.append({"type": "WARNING", "message": f"Bus {bus.id}: Individual charging power ({bus.max_power_kw}kW) exceeds total depot charger capacity ({inputs.charger_capacity_kw}kW)."})
+        if not inputs.charging_sites and bus.max_power_kw > inputs.charger_capacity_kw:
+            issues.append({"type": "WARNING", "code": "BUS_POWER_EXCEEDS_SITE_CAPACITY", "category": "infrastructure", "bus_id": bus.id, "message": f"Bus {bus.id}: Individual charging power ({bus.max_power_kw}kW) exceeds total depot charger capacity ({inputs.charger_capacity_kw}kW)."})
 
         # Check availability vector length
         if len(bus.availability) != num_periods:
             issues.append({
                 "type": "ERROR", 
+                "code": "AVAILABILITY_PROFILE_LENGTH", "category": "data", "bus_id": bus.id,
                 "message": f"Availability vector for bus {bus.id} must be {num_periods} periods long."
             })
 
         # Check if bus is never available
-        if sum(bus.availability) == 0:
+        if len(bus.availability) == len(inputs.electricity_prices) and not any(possible_availability(bus, inputs) if sites_valid else bus.availability):
             issues.append({
                 "type": "WARNING",
-                "message": f"Bus {bus.id} has NO availability for charging during the entire horizon."
+                "code": "NO_CHARGING_AVAILABILITY",
+                "category": "charging",
+                "bus_id": bus.id,
+                "details": {"reason":"missing_charging_mapping_or_window","proof":"none","scope":"current_model_assumptions"},
+                "message": f"Route {bus.id}: No mapped charging availability was found. Check charging-location/node assignments and layovers. This warning alone does not prove that the timetable is energetically infeasible."
             })
 
     # Check 4: Readiness consistency
@@ -100,7 +282,8 @@ async def validate_inputs(inputs: OptimizationInputs):
         if total_readiness == 0 and len(inputs.buses) > 0:
             issues.append({
                 "type": "WARNING",
-                "message": "Next-day readiness is ENABLED but total morning buffer requirement is 0. Verify your Umlauf data or consider if this is intended."
+                "code": "NEXT_DAY_REQUIREMENT_EMPTY", "category": "energy",
+                "message": "Next-day readiness is enabled but the total morning energy requirement is zero. Verify the route data or disable next-day readiness if this is intended."
             })
 
     # Check 5: BESS Configuration (Stationary Storage)
@@ -132,17 +315,21 @@ async def validate_inputs(inputs: OptimizationInputs):
         if inputs.pv_config.capacity_kw <= 0:
             issues.append({"type": "WARNING", "message": "PV: Peak power is 0 or negative, but a PV scenario is selected."})
 
+    if (inputs.charging_sites or policy_active(inputs)) and not any(issue["type"] == "ERROR" for issue in issues):
+        issues.extend(energy_feasibility_issues(inputs,route_energy_checks))
+
     if any(issue["type"] == "ERROR" for issue in issues):
-        return {"status": "invalid", "issues": issues}
+        return response({"status": "invalid", "issues": issues})
     
     if issues:
-        return {"status": "warning", "issues": issues}
+        return response({"status": "warning", "issues": issues})
 
-    return {"status": "valid", "message": "All inputs are consistent and ready for optimization", "issues": []}
+    return response({"status": "valid", "message": "All inputs are consistent and ready for optimization", "issues": []})
 
 @app.post("/api/data/pre-scan-excel")
 async def handle_excel_pre_scan(
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    sheet_name: Optional[str] = Form(None)
 ):
     """
     Scans the uploaded Excel file to extract all unique node IDs
@@ -150,46 +337,11 @@ async def handle_excel_pre_scan(
     """
     try:
         content = await file.read()
-        import pandas as pd
-        import numpy as np
-        from io import BytesIO
-        
-        try:
-            xl = pd.ExcelFile(BytesIO(content))
-            sheet_name = xl.sheet_names[0]
-            if "Tabelle1" in xl.sheet_names:
-                sheet_name = "Tabelle1"
-            df = xl.parse(sheet_name)
-        except Exception as read_err:
-            raise HTTPException(status_code=400, detail=f"Could not parse Excel file: {str(read_err)}")
-
-        for col in ["von", "nach"]:
-            if col not in df.columns:
-                df[col] = np.nan
-        
-        all_nodes_set = set(df['von'].dropna().astype(str).unique()) | set(df['nach'].dropna().astype(str).unique())
-        all_nodes = sorted(list(all_nodes_set))
-
-        suggested = set()
-        if 'Typ' in df.columns:
-            suggested.update(df[df['Typ']=='A']['nach'].dropna().astype(str).unique())
-            suggested.update(df[df['Typ']=='E']['von'].dropna().astype(str).unique())
-        
-        suggested = suggested & all_nodes_set
-        
-        if not suggested:
-            suggested = {n for n in all_nodes if 'DEPOT' in n.upper() or 'DEP' in n.upper() or 'VS' in n.upper()}
-
-        suggested_nodes = sorted(list(suggested))
-
-        return {
-            "suggested_depot_nodes": suggested_nodes,
-            "all_nodes": all_nodes
-        }
+        return scan_umlauf_excel(content, sheet_name)
     except Exception as e:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Excel Pre-Scan Error: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Excel Pre-Scan Error: {str(e)}")
 
 @app.post("/api/data/process-excel")
 async def handle_excel_upload(
@@ -212,14 +364,14 @@ async def handle_excel_upload(
                 extra_settings = json.loads(settings)
                 proc_settings.update(extra_settings)
             except Exception as json_err:
-                print(f"Error parsing settings JSON: {json_err}")
+                raise ValueError(f'Invalid import settings: {json_err}')
 
         results = process_umlauf_excel(content, settings=proc_settings)
         return results
     except Exception as e:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Excel Processing Error: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Excel Processing Error: {str(e)}")
 
 @app.get("/api/prices/awattar")
 async def get_awattar_prices(date: str, horizon_hours: int = 24):
@@ -238,15 +390,17 @@ async def get_awattar_prices(date: str, horizon_hours: int = 24):
 async def process_prices_for_optimization(
     date: str, 
     horizon_hours: int = 24, 
-    resolution_min: int = 15
+    resolution_min: int = 15,
+    source: str = 'smard',
+    price_window_minutes: int = 15
 ):
     """
     Returns a flattened list of prices mapped to the optimization horizon.
     """
     try:
-        service = PriceService(AWattarProvider())
-        prices = await service.get_prices_for_optimization(date, horizon_hours, resolution_min)
-        return {"prices": prices}
+        return await selected_market_prices(date,horizon_hours,resolution_min,source,price_window_minutes=price_window_minutes)
+    except PriceDataError as error:
+        raise HTTPException(status_code=400,detail=f'{error.code}: {error}')
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Price Mapping Error: {str(e)}")
 
@@ -269,8 +423,8 @@ async def get_historical_context(req: HistoricalContextRequest):
         resolution_min = req.resolution_min
 
         # 1. Prices
-        price_service = PriceService(AWattarProvider())
-        prices = await price_service.get_prices_for_optimization(start_date_clean, horizon_hours, resolution_min)
+        price_evidence=await selected_market_prices(start_date_clean,horizon_hours,resolution_min,req.price_source,price_window_minutes=req.price_window_minutes,flat_rate_eur_kwh=req.flat_rate_eur_kwh)
+        prices=price_evidence['prices']
         
         # 2. PV Yield
         from .services.pv_service import PVService as pv_instance
@@ -288,11 +442,14 @@ async def get_historical_context(req: HistoricalContextRequest):
             "start_date": start_date_clean,
             "end_date": end_date_clean,
             "prices": prices,
+            "price_evidence": price_evidence,
             "pv_yield": pv_yield,
             "temperatures": temps,
             "horizon_hours": horizon_hours,
             "days": days
         }
+    except PriceDataError as error:
+        raise HTTPException(status_code=400,detail=f'{error.code}: {error}')
     except Exception as e:
         import traceback
         traceback.print_exc()

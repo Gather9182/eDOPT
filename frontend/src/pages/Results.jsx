@@ -1,4 +1,14 @@
+import ResultInfoCard from '../components/ResultInfoCard';
+import RouteSummaryExportButton from '../components/RouteSummaryExportButton';
+import FlatRateResults from '../components/FlatRateResults';
 import React, { useState, useEffect, useMemo } from 'react';
+import { arrivalComparison } from '../utils/arrivalComparison';
+import SocPolicyResults from '../components/SocPolicyResults';
+import EndConditionResults from '../components/EndConditionResults';
+import DailyCyclicSummary from '../components/DailyCyclicSummary';
+import {calendarDayIndex,completedSlotForCalendarDay} from '../utils/dailyBoundary';
+import {dailyStatusLabel,contiguousDayWindow} from '../utils/dailyProgress';
+import ChargingCurveResults from '../components/ChargingCurveResults';
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, AreaChart, Area,
   LineChart, Line, Legend, ReferenceLine, ComposedChart, Brush, ReferenceArea
@@ -9,6 +19,9 @@ import {
   MapPin, ArrowRight, ArrowLeft, Loader2, Maximize, Sun, CloudSun, Thermometer, ShieldCheck, Leaf, X, GitCompare, LayoutDashboard, PiggyBank, Calendar
 } from 'lucide-react';
 import { getItem, setItem } from '../utils/db';
+import ChargingSiteResults from '../components/ChargingSiteResults';
+import { buildChargingSessions } from '../utils/chargingOrigin';
+import ExcludedRoutesNotice from '../components/ExcludedRoutesNotice';
 
 const toMinutesForSort = (hhmm) => {
   if (!hhmm) return 0;
@@ -48,10 +61,11 @@ const SimulationDatePicker = ({ results, selectedDay, setSelectedDay, setAuditAc
   const dropdownContent = useMemo(() => {
     const startDateStr = results.run_metadata?.inputs?.start_date || results.run_metadata?.settings?.longTermConfig?.startDate || '2026-01-01';
     const baseDate = new Date(startDateStr);
+    const dayRecords=new Map((results.day_records || []).map(day=>[day.day_index,day]));
     
     // Show Current Selection's Month or First Month
     const focalDate = selectedDay !== null 
-      ? new Date(baseDate.getTime() + selectedDay * 86400000) 
+      ? new Date(baseDate.getTime() + calendarDayIndex(results,selectedDay) * 86400000)
       : new Date(baseDate);
     
     focalDate.setMonth(focalDate.getMonth() + calendarOffset);
@@ -88,11 +102,20 @@ const SimulationDatePicker = ({ results, selectedDay, setSelectedDay, setAuditAc
             
             {Array.from({ length: daysInMonth }).map((_, i) => {
               const dNum = i + 1;
-              const dayIndex = firstDayIndex + i;
+              const dayIndex = completedSlotForCalendarDay(results,firstDayIndex + i);
+              const record=dayRecords.get(firstDayIndex+i);
               
               const exists = dailyOverviewData[dayIndex];
               const isActive = selectedDay === dayIndex;
               
+              if (!exists && record && record.status!=='completed') {
+                const reason=typeof record.error?.detail==='string' ? record.error.detail : 'No usable result is available.';
+                return <button type="button" key={i} disabled className={`calendar-day-excluded is-${record.status}`}
+                  title={`${record.date}: ${dailyStatusLabel(record.status)}. Excluded from calculations. ${reason}`}
+                  aria-label={`${record.date}: ${dailyStatusLabel(record.status)}, excluded from calculations. ${reason}`}>
+                  <span>{dNum}</span><small>{dailyStatusLabel(record.status)}</small>
+                </button>;
+              }
               if (!exists) return <div key={i} style={{ height: '44px', display: 'flex', alignItems: 'center', justifySelf: 'center', fontSize: '13px', color: '#f3f4f6' }}>{dNum}</div>;
 
               let bgStyle = 'transparent';
@@ -168,7 +191,7 @@ const SimulationDatePicker = ({ results, selectedDay, setSelectedDay, setAuditAc
               { label: 'Beginning of Horizon', idx: 0 },
               { label: 'End of Horizon', idx: dailyOverviewData.length - 1 },
               { label: 'Peak Load Event', idx: dailyOverviewData.reduce((p, c, i, a) => c.peakLoad > a[p].peakLoad ? i : p, 0) },
-              { label: 'Highest Savings', idx: dailyOverviewData.reduce((p, c, i, a) => c.dailySavings > a[p].dailySavings ? i : p, 0) },
+              ...(dailyOverviewData.some(day => day.dailySavings !== null) ? [{ label: 'Highest Savings', idx: dailyOverviewData.reduce((p, c, i, a) => c.dailySavings > a[p].dailySavings ? i : p, 0) }] : []),
               { label: 'Most Economical', idx: dailyOverviewData.reduce((p, c, i, a) => c.totalCost < a[p].totalCost ? i : p, 0) },
             ].map((preset) => {
               const isActive = selectedDay === preset.idx;
@@ -223,7 +246,7 @@ const SimulationDatePicker = ({ results, selectedDay, setSelectedDay, setAuditAc
               }}>
                 <span>{new Date(results.run_metadata?.inputs?.start_date || results.run_metadata?.settings?.longTermConfig?.startDate || '2026-01-01').toLocaleDateString('default', { day: 'numeric', month: 'long', year: 'numeric' })}</span>
                 <span style={{ color: '#d1d5db' }}>—</span>
-                <span>{new Date(new Date(results.run_metadata?.inputs?.start_date || results.run_metadata?.settings?.longTermConfig?.startDate || '2026-01-01').getTime() + (dailyOverviewData.length - 1) * 86400000).toLocaleDateString('default', { day: 'numeric', month: 'long', year: 'numeric' })}</span>
+                <span>{new Date(new Date(results.run_metadata?.inputs?.start_date || results.run_metadata?.settings?.longTermConfig?.startDate || '2026-01-01').getTime() + calendarDayIndex(results,dailyOverviewData.length - 1) * 86400000).toLocaleDateString('default', { day: 'numeric', month: 'long', year: 'numeric' })}</span>
               </div>
               <button 
                 onClick={() => setSelectedDay(null)}
@@ -430,7 +453,7 @@ const SimulationDatePicker = ({ results, selectedDay, setSelectedDay, setAuditAc
                   Selected: <strong style={{ color: '#111827' }}>Day {Number(selectedDay) + 1}</strong> ({
                     (() => {
                       const baseDate = new Date(results.run_metadata?.inputs?.start_date || results.run_metadata?.settings?.longTermConfig?.startDate || '2026-01-01');
-                      const selDate = new Date(baseDate.getTime() + Number(selectedDay) * 86400000);
+                      const selDate = new Date(baseDate.getTime() + calendarDayIndex(results,selectedDay) * 86400000);
                       return selDate.toLocaleDateString('default', { day: 'numeric', month: 'long', year: 'numeric' });
                     })()
                   }) — <strong style={{ color: '#10b981' }}>€{dailyOverviewData[Number(selectedDay)]?.totalCost.toFixed(0)}</strong> cost
@@ -916,7 +939,7 @@ const DailyEnergyMixCard = ({
         <div className="modal-overlay" style={{ zIndex: 2400 }} onClick={() => toggleFullscreen(null)} />
       )}
       <div ref={cardRef} className={`card shadow-sm border-l-4 border-l-primary ${fullscreenChart === 'energyMix' ? 'expanded' : ''}`} style={{ position: 'relative' }}>
-          <div className="flex justify-between items-center mb-6" style={{ position: 'relative', zIndex: 10 }}>
+          <div className="flex justify-between items-center mb-6" style={{ position: 'relative', zIndex: 10, flexWrap:'wrap', gap:16 }}>
               <div>
                   <h3 className="card-title text-primary flex items-center gap-2">
                      <GitCompare size={18} /> Daily Energy Mix & Source Attribution
@@ -927,7 +950,7 @@ const DailyEnergyMixCard = ({
                   </h3>
                   <p className="card-description">Daily source attribution for total fleet demand. Drag the brush below to zoom synchronously.</p>
               </div>
-              <div className="flex items-center gap-6">
+              <div className="flex items-center gap-6" style={{flexWrap:'wrap'}}>
                   {isZoomed && (
                       <button 
                           onClick={handleResetZoom}
@@ -1120,7 +1143,7 @@ const DailyEnergyMixCard = ({
             ) : (
                 <ResponsiveContainer>
                     <ComposedChart 
-                        data={zoomedData} 
+                        data={zoomedData}
                         style={{ cursor: 'pointer' }}
                         onClick={(state) => {
                             if (state && state.activeTooltipIndex !== undefined) {
@@ -1160,7 +1183,7 @@ const DailyEnergyMixCard = ({
                         <Tooltip 
                             cursor={{fill: 'var(--primary)', opacity: 0.05}}
                             contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: 'var(--shadow-lg)' }}
-                            formatter={(val, name) => [`${Math.round(val)} kWh`, name.replace('Kwh', ' (kWh)')]}
+                            formatter={(val, name) => [`${Math.round(val)} kWh`, String(name).replace('Kwh', '')]}
                             labelFormatter={tooltipLabelFormatter}
                         />
                         {sourcesVisible.grid && (
@@ -1213,8 +1236,8 @@ const DailyEnergyMixCard = ({
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '10px' }}>
           <ChartDownloadMenu 
-            title="Daily Energy Mix" 
-            data={zoomedData} 
+            title="Daily Energy Mix"
+            data={zoomedData}
             columns={[
               { key: 'gridKwh', label: 'Grid Import (kWh)' },
               ...(hasPv ? [{ key: 'pvUsedKwh', label: 'PV Direct (kWh)' }] : []),
@@ -1709,6 +1732,7 @@ const Results = () => {
   // Overview Data for Long-Term - optimized to run in O(N) single-pass without array slices
   const dailyOverviewData = useMemo(() => {
     if (!results || !results.is_long_term) return [];
+    const referenceComparable = arrivalComparison(results).energyComparable;
     
     const overviewData = [];
     const totalDays = results.total_days || Math.floor((results.aggregated_load_profile?.length || 0) / pointsPerDay);
@@ -1774,15 +1798,15 @@ const Results = () => {
       const avgSoc = bessCap > 0 ? (sumBessSoc / denominator) / bessCap * 100 : 0;
       const avgTemp = sumTemp / denominator;
       
-      const baselineCost = baselineCostRaw !== 0 ? baselineCostRaw : (totalCost > 0 ? totalCost * 1.15 : totalCost * 0.85);
-      const dailySavings = baselineCost - totalCost;
+      const baselineCost = baselineCostRaw;
+      const dailySavings = referenceComparable ? baselineCost - totalCost : null;
       runningSavings += dailySavings;
       runningCost += totalCost;
 
       const dailyCo2Saved = ((sumBaseline - sumGrid) * dt * co2Factor) / 1000000;
       runningCo2Savings += dailyCo2Saved;
       
-      const currentDate = new Date(startDate.getTime() + i * 24 * 60 * 60 * 1000);
+      const currentDate = new Date(startDate.getTime() + calendarDayIndex(results,i) * 24 * 60 * 60 * 1000);
       const dateLabel = currentDate.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
       const monthLabel = currentDate.toLocaleDateString('en-US', { month: 'long' });
       const monthVal = currentDate.getMonth();
@@ -1793,6 +1817,7 @@ const Results = () => {
 
       overviewData.push({
         day: i + 1,
+        calendarDay:calendarDayIndex(results,i),
         dayLabel: `Day ${i + 1}`,
         dateLabel: dateLabel,
         dateIso: dateIso,
@@ -1809,15 +1834,15 @@ const Results = () => {
         totalCost: totalCost,
         baselineCost: baselineCost,
         dailySavings: dailySavings,
-        cumulativeSavings: runningSavings,
+        cumulativeSavings: referenceComparable ? runningSavings : null,
         cumulativeCost: runningCost,
         netBalance: -runningCost,
         solarShare: solarShare,
         avgTemp: avgTemp,
         peakLoad: maxLoad,
         peakPv: maxPv,
-        dailyCo2Saved: dailyCo2Saved,
-        cumulativeCo2Savings: runningCo2Savings
+        dailyCo2Saved: referenceComparable ? dailyCo2Saved : null,
+        cumulativeCo2Savings: referenceComparable ? runningCo2Savings : null
       });
     }
 
@@ -1826,8 +1851,7 @@ const Results = () => {
       const half = Math.floor(windowSize / 2);
       let sum = 0;
       let count = 0;
-      const start = Math.max(0, idx - half);
-      const end = Math.min(data.length - 1, idx + half);
+      const {start,end}=contiguousDayWindow(data,idx,half,half);
       for (let j = start; j <= end; j++) {
         sum += data[j][key];
         count++;
@@ -1839,7 +1863,7 @@ const Results = () => {
     const getTrailingSMA = (data, key, idx, windowSize) => {
       let sum = 0;
       let count = 0;
-      const start = Math.max(0, idx - windowSize + 1);
+      const {start}=contiguousDayWindow(data,idx,windowSize-1);
       for (let j = start; j <= idx; j++) {
         sum += data[j][key];
         count++;
@@ -2156,17 +2180,13 @@ const Results = () => {
   } : { avg: 0, max: 0, min: 0 };
 
   // Calculate dynamic KPIs against baseline
-  const totalOptimizedCost = results.total_cost_eur;
-  const totalBaselineCost = results.baseline_cost_eur || (results.baseline_aggregated_load_profile?.reduce((acc, load, i) => {
-    const price = (results.electricity_prices || [])[i] || 0;
-    return acc + (load * price * dt);
-  }, 0) / 1000) || totalOptimizedCost * 1.15;
+  const arrivalReference = arrivalComparison(results);
+  const totalBaselineCost = arrivalReference.cost;
 
   const totalBaselineEnergyMwh = results.baseline_aggregated_load_profile 
     ? (results.baseline_aggregated_load_profile.reduce((a, b) => a + b, 0) * dt / 1000)
     : results.total_energy_mwh;
 
-  const savingsPercent = totalBaselineCost > 0 ? ((totalBaselineCost - totalOptimizedCost) / totalBaselineCost) * 100 : 0;
   const recommendedCharges = results.bus_diagnostics?.filter(d => d.is_charged).length || 0;
   
   // Dynamic totals for cards (Day or Global)
@@ -2196,7 +2216,7 @@ const Results = () => {
 
 
 
-  const showGlobalComparison = !results.is_long_term || !isDrillDown;
+  const showGlobalComparison = arrivalReference.comparable && (!results.is_long_term || !isDrillDown);
   const stats = [
     { 
       label: isDrillDown ? (results.is_long_term ? `Energy Import (Day ${Number(selectedDay) + 1})` : 'Energy Import') : 'Total Energy Import', 
@@ -2215,7 +2235,7 @@ const Results = () => {
         </>
       ), 
       icon: <DollarSign size={18} />, 
-      delta: showGlobalComparison ? `-${(savingsPercent || 0).toFixed(1)}%` : null,
+      delta: showGlobalComparison && arrivalReference.percent !== null ? `${arrivalReference.percent.toFixed(1)}% savings` : null,
       desc: (isDrillDown && results.is_long_term) ? 'Calculated cost for this specific day based on the optimized schedule.' : 'Total procurement cost. Savings are compared to a standard charge-on-arrival baseline.'
     },
     { 
@@ -2231,7 +2251,7 @@ const Results = () => {
 
   stats.push({
     label: isDrillDown ? (results.is_long_term ? `Daily CO2 Savings (Day ${Number(selectedDay) + 1})` : 'CO2 Emission Savings') : 'CO2 Emission Savings',
-    value: `${co2SavedVal.toFixed(3)} t CO2`,
+    value: !arrivalReference.energyComparable ? 'n.a.' : `${co2SavedVal.toFixed(3)} t CO2`,
     icon: <Leaf size={18} className="text-emerald-500" />,
     desc: isDrillDown 
       ? 'The amount of CO2 emissions saved on this specific day compared to the baseline load profile.' 
@@ -2260,7 +2280,7 @@ const Results = () => {
 
     stats.push({
       label: 'Total Net Savings',
-      value: `€${(totalBaselineCost - totalOptimizedCost).toLocaleString(undefined, { maximumFractionDigits: 0 })}`,
+      value: arrivalReference.savings === null ? 'n.a.' : `€${arrivalReference.savings.toLocaleString(undefined, { maximumFractionDigits: 0 })}`,
       icon: <PiggyBank size={18} className="text-indigo-500" />,
       desc: 'Net financial benefit compared to the charge-on-arrival baseline across the full period.'
     });
@@ -2296,13 +2316,14 @@ const Results = () => {
         // We pre-calculate the state of all buses up to this step i
         if (!auditInputs.buses) return { time: d.time, load: loadVal, price: priceVal, energy, cost, buses: new Set() };
         
-        const fleetSocs = auditInputs.buses.map(b => b.initial_soc_kwh || 0);
+        const baselineBuses = auditInputs.scheduled_buses || auditInputs.buses;
+        const fleetSocs = baselineBuses.map(b => b.initial_soc_kwh || 0);
         for (let t = 0; t <= i; t++) {
            let stepGridKw = 0;
            let stepSockets = 0;
            
-           for (let bIdx = 0; bIdx < auditInputs.buses.length; bIdx++) {
-              const bus = auditInputs.buses[bIdx];
+           for (let bIdx = 0; bIdx < baselineBuses.length; bIdx++) {
+              const bus = baselineBuses[bIdx];
               fleetSocs[bIdx] -= (bus.trip_energy_profile_kwh?.[t] || 0);
               fleetSocs[bIdx] = Math.max(0, fleetSocs[bIdx]);
 
@@ -2480,164 +2501,6 @@ const Results = () => {
     );
   };
 
-  const downloadCSV = (content, filename) => {
-    const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    link.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleExport = () => {
-    if (!results) return;
-
-    const getFormattedBaseFilename = (suffix, ext) => {
-      let scenario = results.scenario || 'baseline';
-      if (scenario === 'depot') scenario = 'baseline';
-      if (scenario === 'pv_bess') scenario = 'pvbess';
-      
-      const term = results.is_long_term ? 'Longterm' : 'Shortterm';
-      
-      let dateStr = results.run_metadata?.inputs?.start_date || 
-                    results.run_metadata?.settings?.longTermConfig?.startDate || 
-                    results.run_metadata?.inputs?.pv_config?.reference_date ||
-                    results.run_metadata?.inputs?.reference_date ||
-                    results.run_metadata?.timestamp;
-                    
-      if (!dateStr) {
-        dateStr = new Date().toISOString();
-      }
-      
-      let formattedDate = '010126';
-      try {
-        const dateObj = new Date(dateStr);
-        if (!isNaN(dateObj.getTime())) {
-          const day = String(dateObj.getDate()).padStart(2, '0');
-          const month = String(dateObj.getMonth() + 1).padStart(2, '0');
-          const year = String(dateObj.getFullYear()).slice(-2);
-          formattedDate = `${day}${month}${year}`;
-        }
-      } catch (e) {
-        console.error("Error formatting date for filename:", e);
-      }
-      
-      return `eDOPT_${scenario}-${term}_${formattedDate}_${suffix}.${ext}`;
-    };
-
-    const runtimeMeta = results.run_metadata || {};
-    const metaHeader = [
-      `# Antigravity eDOPT - Optimization Export`,
-      `# Run Timestamp: ${runtimeMeta.timestamp || new Date().toISOString()}`,
-      `# Depot Capacity: ${runtimeMeta.inputs?.grid_limit_kw || 'N/A'} kW`,
-      `# Total Cost: EUR ${results.total_cost_eur}`,
-      `# -------------------------------------------`,
-      ``
-    ].join('\n');
-
-    // 1. Aggregated Load CSV (Audit version)
-    const summaryHeaders = ['Time', 'Grid Power (kW)', 'Market Price (Wholesale, EUR/MWh)', 'Effective Price (incl. Markups, EUR/MWh)', 'Grid Energy / Period (kWh)', 'Cost / Period (EUR)'];
-    const summaryRows = chartData.map(d => [
-        d.time, 
-        (d.load || 0).toFixed(2), 
-        (d.marketPrice || 0).toFixed(2), 
-        (d.price || 0).toFixed(2),
-        ((d.load || 0) * dt).toFixed(3),
-        ((d.load || 0) * (d.price || 0) * dt / 1000).toFixed(4)
-    ]);
-    const summaryCSV = metaHeader + [summaryHeaders.join(','), ...summaryRows.map(r => r.join(','))].join('\n');
-    downloadCSV(summaryCSV, getFormattedBaseFilename('depot_summary_audit', 'csv'));
-
-    // 2. Detailed Schedules Pivot
-    if (results.schedules) {
-        const busIds = Object.keys(results.schedules);
-        const detailHeaders = ['Time', ...busIds];
-        const detailRows = Array.from({ length: results.aggregated_load_profile.length }, (_, i) => {
-          const timeStr = `${Math.floor(i * timeStepMin / 60)}:${String(i * timeStepMin % 60).padStart(2, '0')}`;
-          const busPowers = busIds.map(id => results.schedules[id][i] || 0);
-          return [timeStr, ...busPowers];
-        });
-        const detailCSV = metaHeader + [detailHeaders.join(','), ...detailRows.map(r => r.join(','))].join('\n');
-        
-        setTimeout(() => {
-            downloadCSV(detailCSV, getFormattedBaseFilename('detailed_schedules', 'csv'));
-        }, 500);
-    }
-
-    // 3. Fleet Health Diagnostics
-    if (results.bus_diagnostics) {
-        const diagHeaders = [
-            'Umlauf ID', 'Vehicle Type', 'Capacity (kWh)', 'Distance (km)', 
-            'TARGET Initial SoC (kWh)', 'ACTUAL Initial SoC (kWh)',
-            'TARGET Reserve (kWh)', 'ACTUAL Min SoC (kWh)', 
-            'Final SoC (kWh)', 'Next-Day Buffer (kWh)',
-            'Total Demand (kWh)', 'Total Charged (kWh)', 'Was Charged', 
-            'Health Status', 'Diagnostic Reason'
-        ];
-        const diagRows = results.bus_diagnostics.map(d => [
-            d.id, 
-            `"${d.vehicle_type || ''}"`,
-            d.capacity_kwh, 
-            d.total_distance_km || 0,
-            d.target_initial_soc_kwh || 0,
-            d.initial_soc_kwh, 
-            d.target_min_final_soc_kwh || 0,
-            d.min_soc_reached_kwh, 
-            d.final_soc_kwh, 
-            d.next_day_required_energy_kwh || 0,
-            d.total_trip_energy_kwh, 
-            d.total_charged_energy_kwh,
-            d.is_charged ? 'YES' : 'NO',
-            d.status_flag,
-            `"${d.diagnostic_reason || ''}"` // Wrap in quotes for safety with commas
-        ]);
-        const diagCSV = metaHeader + [diagHeaders.join(','), ...diagRows.map(r => r.join(','))].join('\n');
-        
-        setTimeout(() => {
-            downloadCSV(diagCSV, getFormattedBaseFilename('fleet_diagnostics', 'csv'));
-        }, 1000);
-    }
-
-    // 4. Full Route Audit (Trip-level detail)
-    const allBusInputs = results.run_metadata?.inputs?.buses || [];
-    if (allBusInputs.length > 0) {
-        const auditHeaders = [
-            'Umlauf ID', 'Fahrtnummer', 'Typ', 'Fahrtart', 'Start', 'End', 
-            'Von', 'Von (Desc)', 'Nach', 'Nach (Desc)', 'Dist (m)', 'Energy (kWh)', 'Is Technical?'
-        ];
-        const auditRows = [];
-        allBusInputs.forEach(bus => {
-            if (bus.trips) {
-                bus.trips.forEach(t => {
-                    auditRows.push([
-                        bus.id,
-                        `"${t.fahrtnummer || ''}"`,
-                        t.typ || '',
-                        `"${t.fahrtart || ''}"`,
-                        t.start || '',
-                        t.end || '',
-                        t.von || '',
-                        `"${t.von_desc || ''}"`,
-                        t.nach || '',
-                        `"${t.nach_desc || ''}"`,
-                        t.dist_m || 0,
-                        t.energy_kwh || 0,
-                        t.is_technical ? 'YES' : 'NO'
-                    ]);
-                });
-            }
-        });
-
-        if (auditRows.length > 0) {
-            const auditCSV = metaHeader + [auditHeaders.join(','), ...auditRows.map(r => r.join(','))].join('\n');
-            setTimeout(() => {
-                downloadCSV(auditCSV, getFormattedBaseFilename('full_route_audit', 'csv'));
-            }, 1500);
-        }
-    }
-  };
-
   const handleSaveToComparison = async () => {
     if (!results) return;
     setSaveStatus('saving');
@@ -2714,6 +2577,23 @@ const Results = () => {
         )}
       </div>
       
+      {results.is_long_term && !isDrillDown && <div className="flex gap-2 mb-4" style={{alignItems:'flex-start',flexWrap:'wrap'}}>
+        <RouteSummaryExportButton results={results} />
+        <button className="btn btn-primary" disabled title="PDF reporting is currently disabled">Report PDF</button>
+      </div>}
+      <ResultInfoCard title="Analysis details & checks"
+        summary={`${results.is_long_term ? `${results.total_days}/${results.requested_days || results.total_days} days evaluated · ` : ''}Charging locations · SoC limits · battery checks · price assumptions${!arrivalReference.comparable ? ' · Arrival comparison unavailable' : ''}`}
+        status={results.long_term_mode==='daily_cyclic' && results.run_status!=='completed' ? 'Partial results' : 'Show details'}
+        tone={results.long_term_mode==='daily_cyclic' && results.run_status!=='completed' ? 'warning' : undefined}>
+      <ExcludedRoutesNotice ids={results.run_metadata?.excluded_bus_ids} reasons={results.run_metadata?.excluded_bus_reasons} />
+      <DailyCyclicSummary results={results} />
+      <FlatRateResults results={results} />
+      <ChargingSiteResults results={results} day={results.is_long_term && isDrillDown ? selectedDay : null} />
+      <SocPolicyResults policy={results.soc_policy} />
+      <EndConditionResults condition={results.end_condition} />
+      <ChargingCurveResults curve={results.charging_curve || results.run_metadata?.inputs?.charging_curve} />
+      {!arrivalReference.comparable && <p role="status" className="card p-4 mb-4 text-warning">Savings: n.a. {arrivalReference.reason} {results.baseline_issues?.slice(0,3).join(' ')}</p>}
+      </ResultInfoCard>
       {results.storage_pruned && (
         <div className="bg-warning/10 border border-warning/20 rounded-2xl p-4 mb-8 animate-in slide-in-from-top-2 duration-500">
           <div className="flex items-start gap-3">
@@ -2745,7 +2625,7 @@ const Results = () => {
       {!isDrillDown && results.is_long_term && (
         <div className={`grid grid-cols-4 gap-6 mb-8`}>
           {stats.map((stat, i) => (
-            <div key={i} className="card stat-card shadow-sm flex-col items-start gap-2 hover:shadow-md transition-all">
+            <div key={i} className="card stat-card shadow-sm flex-col items-start gap-2">
               <div className="flex items-center gap-3 w-full">
                 <div className="stat-icon">{stat.icon}</div>
                 <div className="stat-info flex-1">
@@ -3588,9 +3468,7 @@ const Results = () => {
       {isDrillDown && (
       <div className="flex justify-between items-center mb-6">
         <div className="flex gap-2">
-          <button className="btn btn-outline" onClick={handleExport}>
-            <Download size={18} /> Export Data
-          </button>
+          <RouteSummaryExportButton results={results} />
           <button 
             className={`btn ${saveStatus === 'saved' ? 'btn-primary' : 'btn-outline'} transition-all`} 
             onClick={handleSaveToComparison}
@@ -3601,7 +3479,7 @@ const Results = () => {
              <GitCompare size={18} />} 
             {saveStatus === 'saved' ? 'Saved to Compare' : 'Save for Comparison'}
           </button>
-          <button className="btn btn-primary" onClick={() => window.print()}>Report PDF</button>
+          <button className="btn btn-primary" disabled title="PDF reporting is currently disabled">Report PDF</button>
         </div>
       </div>
       )}
@@ -3703,7 +3581,7 @@ const Results = () => {
                   </div>
                   <div>
                     <div className="text-[10px] text-muted font-bold uppercase flex items-center gap-1">Grid Savings</div>
-                    <div className="font-bold text-sm text-primary">€{currentGridSavings.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                    <div className="font-bold text-sm text-primary">{results.is_long_term && !arrivalReference.energyComparable ? 'n.a.' : `€${currentGridSavings.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}</div>
                   </div>
                </div>
             </div>
@@ -3914,7 +3792,7 @@ const Results = () => {
         </div>
       )}
 
-      {isDrillDown && (
+      {isDrillDown && arrivalReference.comparable && (
         <div className="card mb-8">
           <div className="flex justify-between items-center mb-6 h-8">
             <h3 className="text-primary font-bold flex items-center gap-2 text-lg leading-none">
@@ -4038,17 +3916,30 @@ const Results = () => {
                 {results.bus_diagnostics?.slice(0, isFleetExpanded ? undefined : 10).map((diag) => {
                   const isExpanded = expandedBus === diag.id;
                   const socProfile = results.soc_profiles?.[diag.id] || [];
-                  const simSteps = results.aggregated_load_profile.length;
+                  const simSteps = results.schedules?.[diag.id]?.length || results.aggregated_load_profile.length;
                   const simHours = simSteps * dt;
                   
                   const busData = results.run_metadata?.inputs?.buses?.find(b => String(b.id) === String(diag.id));
+                  const tripNodeLabel = (node, description) => description ||
+                    results.run_metadata?.inputs?.charging_sites?.find(site => site.id === node)?.name || node;
                   let trips = [...(busData?.trips || [])];
+                  if (results.is_long_term && selectedDay !== null) {
+                    const dayStart = Number(selectedDay)*1440;
+                    const transfers = (results.additional_trips?.[diag.id] || []).filter(trip => trip.start_min >= dayStart && trip.start_min < dayStart+1440);
+                    const clock = minute => `${String(Math.floor(minute/60)%24).padStart(2,'0')}:${String(minute%60).padStart(2,'0')}`;
+                    trips.push(...transfers.map(trip => ({...trip,start_min:trip.start_min-dayStart,end_min:trip.end_min-dayStart,
+                      start:clock(trip.start_min),end:clock(trip.end_min)})));
+                    trips.sort((a,b) => a.start_min-b.start_min);
+                  }
                   
                   // For multi-day scenarios, replicate the trip sequence for the second day if not provided
                   if (simHours > 24 && trips.length > 0) {
-                    const maxTripTime = Math.max(...trips.map(t => t.start_min || t.start_time_min || toMinutesForSort(t.start)));
+                    // Only the scheduled route repeats. Optional detours are
+                    // already recorded individually by the solver.
+                    const scheduledTrips = trips.filter(t => !t.opportunity_id);
+                    const maxTripTime = Math.max(...scheduledTrips.map(t => t.start_min || t.start_time_min || toMinutesForSort(t.start)));
                     if (maxTripTime < 1440) {
-                       const day2Trips = trips.map(t => {
+                       const day2Trips = scheduledTrips.map(t => {
                           const startMin = (t.start_min !== undefined ? t.start_min : t.start_time_min !== undefined ? t.start_time_min : toMinutesForSort(t.start)) + 1440;
                           const endMin = (t.end_min !== undefined ? t.end_min : t.end_time_min !== undefined ? t.end_time_min : toMinutesForSort(t.end)) + 1440;
                           return {
@@ -4064,9 +3955,9 @@ const Results = () => {
                   }
                   
                   // Weave charging into trips
-                  const chargingEvents = [];
-                  const schedule = results.schedules?.[diag.id] || [];
-                  let currentCharge = null;
+                  const chargingEvents = buildChargingSessions(results, diag.id, {
+                    offsetMinutes: results.is_long_term && selectedDay !== null ? Number(selectedDay) * 1440 : 0,
+                  });
                   
                   // Calculate cyclic buffer (Look-Ahead emulation)
                   // If look-ahead is ON but backend provided 0 (no Day 3 data), we look at early morning trips of Day 1
@@ -4077,36 +3968,6 @@ const Results = () => {
                   const cyclicBuffer = morningTrips.reduce((acc, t) => acc + (t.energy_kwh || 0), 0);
                   const effectiveBuffer = diag.next_day_required_energy_kwh || (results.run_metadata?.inputs?.use_next_day_readiness ? cyclicBuffer : 0);
                   
-                  schedule.forEach((kw, t) => {
-                      if (kw > 5) { // 5kW threshold
-                          if (!currentCharge) {
-                              currentCharge = {
-                                  type: 'C',
-                                  start: `${Math.floor(t * timeStepMin / 60)}:${String(t * timeStepMin % 60).padStart(2, '0')}`,
-                                  startTimeMin: t * timeStepMin,
-                                  kWs: [kw]
-                              };
-                          } else {
-                              currentCharge.kWs.push(kw);
-                          }
-                      } else {
-                          if (currentCharge) {
-                              const endT = t;
-                              currentCharge.end = `${Math.floor(endT * timeStepMin / 60)}:${String(endT * timeStepMin % 60).padStart(2, '0')}`;
-                              currentCharge.avgKw = currentCharge.kWs.reduce((a,b)=>a+b,0) / currentCharge.kWs.length;
-                              currentCharge.totalKwh = (currentCharge.avgKw * currentCharge.kWs.length * dt);
-                              chargingEvents.push(currentCharge);
-                              currentCharge = null;
-                          }
-                      }
-                  });
-                  if (currentCharge) {
-                      currentCharge.end = `${Math.floor(simSteps * timeStepMin / 60)}:00`;
-                      currentCharge.avgKw = currentCharge.kWs.reduce((a,b)=>a+b,0) / currentCharge.kWs.length;
-                      currentCharge.totalKwh = (currentCharge.avgKw * currentCharge.kWs.length * dt);
-                      chargingEvents.push(currentCharge);
-                  }
-
                   const mergedSequence = [
                       ...trips.map(t => ({
                         ...t, 
@@ -4306,13 +4167,14 @@ const Results = () => {
                                             seg.type === 'C' ? 'text-success' : 
                                             seg.is_technical ? 'bg-muted/10 text-muted opacity-60 px-2 py-0.5 rounded' : 'bg-border/20 text-muted px-2 py-0.5 rounded'
                                           }`}>
-                                             {seg.type === 'C' ? 'Charging Session' : seg.is_technical ? 'Log Point' : seg.type === 'A' ? 'Depot Arrival' : seg.type === 'E' ? 'Depot Departure' : 'Transit'}
+                                             {seg.type === 'C' ? <span className={`charging-origin-badge charging-origin-${seg.origin}`}>{seg.badge}</span> : seg.opportunity_id ? 'Charging detour trip' : seg.is_technical ? 'Log Point' : seg.type === 'A' ? 'Depot Arrival' : seg.type === 'E' ? 'Depot Departure' : 'Transit'}
                                           </div>
                                         </div>
                                         
                                         {seg.type === 'C' ? (
                                           <div className="flex flex-col">
-                                            <span className="text-xs font-bold text-success">Depot Charger Active</span>
+                                            <span className="text-xs font-bold text-success">{seg.label}{seg.siteName ? ` · ${seg.siteName}` : ''}</span>
+                                            <span className="text-[10px] text-muted mt-0.5">{seg.explanation}</span>
                                             <div className="text-[10px] text-muted mt-0.5">
                                               Avg: {Math.round(seg.avgKw)} kW • Energy Added: {seg.totalKwh.toFixed(1)} kWh
                                             </div>
@@ -4320,9 +4182,9 @@ const Results = () => {
                                         ) : (
                                           <>
                                             <div className="flex items-center gap-2">
-                                              <span className={`${seg.is_technical ? 'text-[10px]' : 'text-xs font-bold'} text-app`}>{seg.von_desc || seg.von}</span>
+                                              <span className={`${seg.is_technical ? 'text-[10px]' : 'text-xs font-bold'} text-app`}>{tripNodeLabel(seg.von, seg.von_desc)}</span>
                                               {!seg.is_technical && <ArrowRight size={12} className="text-muted opacity-40" />}
-                                              {!seg.is_technical && <span className="text-xs font-bold text-app">{seg.nach_desc || seg.nach}</span>}
+                                              {!seg.is_technical && <span className="text-xs font-bold text-app">{tripNodeLabel(seg.nach, seg.nach_desc)}</span>}
                                             </div>
                                             {!seg.is_technical && (
                                               <div className="text-[10px] text-muted mt-1">
@@ -5273,7 +5135,7 @@ const ResultsSkeleton = ({ results, selectedDay, auditActive }) => {
           {/* Action Buttons */}
           <div className="flex justify-between items-center mb-6">
             <div className="flex gap-2">
-              <button className="btn btn-outline" disabled style={{ opacity: 0.5 }}><Download size={18} /> Export Data</button>
+              <button className="btn btn-outline" disabled style={{ opacity: 0.5 }}><Download size={18} /> Route Summary CSV</button>
               <button className="btn btn-outline" disabled style={{ opacity: 0.5 }}><GitCompare size={18} /> Save for Comparison</button>
               <button className="btn btn-primary" disabled style={{ opacity: 0.5 }}>Report PDF</button>
             </div>

@@ -1,11 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import {arrivalComparison} from '../utils/arrivalComparison';
 import { 
-  Download, FileText, Table as TableIcon, Share2, 
-  AlertCircle, ChevronRight, Play, Loader2, Sparkles, CheckCircle2, ShieldAlert, Palette
+  Download, Table as TableIcon, Share2, Archive,
+  AlertCircle, ChevronRight, Loader2, Sparkles, CheckCircle2, Palette
 } from 'lucide-react';
 import { getItem } from '../utils/db';
-import { exportExcel } from '../services/api';
+import { API_BASE } from '../services/api';
 import { BRANDING } from '../components/PrintReportTemplate';
+import { backgroundExport } from '../utils/backgroundExport';
+import DailyCyclicSummary from '../components/DailyCyclicSummary';
 
 const getFormattedFilename = (results, ext) => {
   if (!results) return `eDOPT_baseline-Shortterm_010126.${ext}`;
@@ -47,6 +50,11 @@ const Export = ({ projectData }) => {
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(null); // 'excel', 'csv', 'json', 'pdf'
   const [downloadSuccess, setDownloadSuccess] = useState(null);
+  const [zipError,setZipError] = useState('');
+  const [zipNotice,setZipNotice] = useState('');
+  const [exportProgress,setExportProgress] = useState(null);
+  const exportController=useRef(null);
+  useEffect(()=>()=>exportController.current?.abort(),[]);
 
   useEffect(() => {
     const loadResults = async () => {
@@ -68,114 +76,39 @@ const Export = ({ projectData }) => {
     setTimeout(() => setDownloadSuccess(null), 3000);
   };
 
-  const handleDownloadExcel = async () => {
-    if (!results) return;
-    setDownloading('excel');
+  const handleBackgroundDownload = async format => {
+    if (!results || exportController.current) return;
+    const controller=new AbortController();
+    exportController.current=controller;
+    setDownloading(format);setZipError('');setZipNotice('');
+    setExportProgress({message:'Starting background export'});
     try {
-      // Append co2 factor dynamically from projectData config if not stored in metadata
-      const payload = { ...results };
-      if (!payload.run_metadata) payload.run_metadata = {};
-      if (!payload.run_metadata.inputs) payload.run_metadata.inputs = {};
-      payload.run_metadata.inputs.co2_emission_factor = projectData.meta?.co2_emission_factor ?? 400.0;
-      
-      const blob = await exportExcel(payload);
-      
-      const url = window.URL.createObjectURL(new Blob([blob]));
-      const link = document.createElement('a');
-      link.href = url;
-      
-      link.setAttribute('download', getFormattedFilename(results, 'xlsx'));
-      document.body.appendChild(link);
-      link.click();
-      link.parentNode.removeChild(link);
-      triggerSuccessAlert('excel');
-    } catch (err) {
-      console.error("Excel download failed:", err);
-      alert("Failed to export Excel file. Please ensure the backend server is running.");
+      const result=await backgroundExport({format,project:projectData,apiBase:API_BASE,now:new Date().toISOString(),
+        environment:{browser:navigator.userAgent,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+          language:navigator.language,frontend_mode:import.meta.env.MODE}},
+        {identity:results.run_metadata?.run_id || results.run_metadata?.timestamp || null,
+          getItem,onProgress:setExportProgress,signal:controller.signal});
+      const url=URL.createObjectURL(result.blob);
+      const link=document.createElement('a');
+      link.href=url;link.download=result.filename || getFormattedFilename(results,format==='analysis' ? 'analysis.zip' : format==='excel' ? 'xlsx' : format);
+      document.body.appendChild(link);link.click();link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      if(format==='analysis') setZipNotice(result.missingCount
+        ? `Analysis ZIP exported with ${result.missingCount} missing-information notes. See README.txt and manifest.json.`
+        : `Analysis ZIP exported: ${result.fileCount} files with results, original run inputs, settings and source data.`);
+      if(format==='routes') setZipNotice(result.notice);
+      triggerSuccessAlert(format);
+    } catch(error) {
+      if(error.name==='AbortError') setZipNotice('Export cancelled. Saved results are unchanged.');
+      else setZipError(`Export failed: ${error.message}`);
     } finally {
-      setDownloading(null);
+      exportController.current=null;setDownloading(null);setExportProgress(null);
     }
   };
-
-  const handleDownloadCSV = () => {
-    if (!results) return;
-    setDownloading('csv');
-    try {
-      const prices = results.electricity_prices || [];
-      const mPrices = results.market_prices || [];
-      const load = results.aggregated_load_profile || [];
-      const baseLoad = results.baseline_aggregated_load_profile || [];
-      const gridImport = results.grid_import_profile || [];
-      const pvYield = results.pv_yield_profile || [];
-      const bessSoc = results.bess_soc_profile || [];
-      const cellTemp = results.bess_cell_temperature_profile_c || [];
-      const ambientTemp = results.ambient_temperature_profile_c || [];
-
-      // Generate Headers
-      let headers = ['Period_Index', 'Price_EUR_MWh', 'Optimized_Grid_Load_kW'];
-      if (mPrices.length > 0) headers.push('Market_Price_EUR_MWh');
-      if (baseLoad.length > 0) headers.push('Baseline_Load_kW');
-      if (gridImport.length > 0) headers.push('Net_Grid_Import_kW');
-      if (pvYield.length > 0) headers.push('PV_Generation_kW');
-      if (bessSoc.length > 0) headers.push('BESS_SoC_kWh');
-      if (ambientTemp.length > 0) headers.push('Ambient_Temp_C');
-      if (cellTemp.length > 0) headers.push('BESS_Cell_Temp_C');
-
-      const csvRows = [headers.join(',')];
-
-      for (let t = 0; t < prices.length; t++) {
-        const row = [t + 1, prices[t], load[t] || 0];
-        if (mPrices.length > 0) row.push(mPrices[t] || 0);
-        if (baseLoad.length > 0) row.push(baseLoad[t] || 0);
-        if (gridImport.length > 0) row.push(gridImport[t] || 0);
-        if (pvYield.length > 0) row.push(pvYield[t] || 0);
-        if (bessSoc.length > 0) row.push(bessSoc[t] || 0);
-        if (ambientTemp.length > 0) row.push(ambientTemp[t] || 0);
-        if (cellTemp.length > 0) row.push(cellTemp[t] || 0);
-        
-        csvRows.push(row.join(','));
-      }
-
-      const csvContent = "data:text/csv;charset=utf-8," + csvRows.join("\n");
-      const encodedUri = encodeURI(csvContent);
-      const link = document.createElement("a");
-      
-      link.setAttribute("href", encodedUri);
-      link.setAttribute("download", getFormattedFilename(results, 'csv'));
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      triggerSuccessAlert('csv');
-    } catch (err) {
-      console.error("CSV download failed:", err);
-      alert("Failed to export CSV timeseries.");
-    } finally {
-      setDownloading(null);
-    }
-  };
-
-  const handleDownloadJSON = () => {
-    if (!results) return;
-    setDownloading('json');
-    try {
-      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(results, null, 2));
-      const downloadAnchor = document.createElement('a');
-      downloadAnchor.setAttribute("href", dataStr);
-      
-      downloadAnchor.setAttribute("download", getFormattedFilename(results, 'json'));
-      document.body.appendChild(downloadAnchor);
-      downloadAnchor.click();
-      document.body.removeChild(downloadAnchor);
-      triggerSuccessAlert('json');
-    } catch (err) {
-      console.error("JSON download failed:", err);
-      alert("Failed to export JSON.");
-    } finally {
-      setDownloading(null);
-    }
-  };
-
-
+  const handleDownloadExcel=()=>handleBackgroundDownload('excel');
+  const handleDownloadCSV=()=>handleBackgroundDownload('csv');
+  const handleDownloadJSON=()=>handleBackgroundDownload('json');
+  const handleDownloadAnalysis=()=>handleBackgroundDownload('analysis');
 
   if (loading) {
     return (
@@ -208,10 +141,9 @@ const Export = ({ projectData }) => {
   // Active run stats
   const scenario = results.scenario || 'baseline';
   const isLongTerm = results.is_long_term || false;
-  const cost = results.total_cost_eur || 0.0;
-  const baseCost = results.baseline_cost_eur || 0.0;
-  const savings = baseCost - cost;
-  const savingsPct = baseCost > 0 ? (savings / baseCost) * 100 : 0.0;
+  const comparison = arrivalComparison(results);
+  const savings = comparison.savings;
+  const savingsPct = comparison.percent;
   const peak = results.peak_load_kw || 0.0;
   
   const co2Factor = projectData.meta?.co2_emission_factor ?? 400.0;
@@ -225,6 +157,16 @@ const Export = ({ projectData }) => {
   const co2SavedT = baseCo2EmissionsT - co2EmissionsT;
 
   const exportOptions = [
+    ...(results.is_long_term ? [{
+      id:'routes',title:'Long-Term Route Summary',format:'CSV',icon:<TableIcon size={24} />,
+      desc:'One row per saved route: vehicle group, timetable kilometres, electric kilometres including executed charging trips, feasibility, grid imports, charging locations and a grid/PV/battery breakdown. Includes excluded routes and period coverage; no annual extrapolation.',
+      action:()=>handleBackgroundDownload('routes'),
+    }] : []),
+    {
+      id:'analysis',title:'Complete Analysis Package',format:'ZIP',icon:<Archive size={24} />,
+      desc:'All stored results, run settings, exact archived solver requests, imported routes, exclusions, charging sites, mappings, original Excel files where available, logs and detailed CSV tables. Includes a README and completeness manifest.',
+      action:handleDownloadAnalysis,
+    },
     { 
       id: 'excel',
       title: 'Formatted Excel Spreadsheet', 
@@ -276,15 +218,19 @@ const Export = ({ projectData }) => {
                 <span className="metadata-value capitalize">{scenario.replace('_', ' ')}</span>
               </div>
               <div className="metadata-item">
+                <span className="metadata-label">Bus end condition</span>
+                <span className="metadata-value">{results.end_condition?.mode === 'cyclic_soc' ? 'Start SoC = End SoC' : results.end_condition?.mode === 'next_day_readiness' ? 'Next-Day Readiness' : results.end_condition?.mode === 'end_reserve' ? 'Minimum end reserve' : 'Not recorded'}</span>
+              </div>
+              <div className="metadata-item">
                 <span className="metadata-label">Total Savings</span>
                 <span className="metadata-value success">
-                  €{savings.toLocaleString(undefined, { maximumFractionDigits: 2 })} ({savingsPct.toFixed(1)}%)
+                  {comparison.comparable ? `€${savings.toLocaleString(undefined, {maximumFractionDigits:2})}${savingsPct === null ? '' : ` (${savingsPct.toFixed(1)}%)`}` : 'n.a. — not comparable'}
                 </span>
               </div>
               <div className="metadata-item">
                 <span className="metadata-label">CO2 Reductions</span>
                 <span className="metadata-value success">
-                  {co2SavedT.toFixed(3)} t CO2
+                  {comparison.energyComparable ? `${co2SavedT.toFixed(3)} t CO2` : 'n.a. — not comparable'}
                 </span>
               </div>
               <div className="metadata-item">
@@ -304,7 +250,7 @@ const Export = ({ projectData }) => {
           
           <div className="flex items-center gap-2 text-xs text-secondary bg-app/50 p-3 rounded-lg border border-border mt-4">
             <CheckCircle2 size={16} className="text-success flex-shrink-0" />
-            <span>This dataset matches the parameters configured in the <b>Model Parameters</b> dashboard.</span>
+            <span>Results belong to the saved run. Current project settings may differ; the analysis ZIP identifies both snapshots separately.</span>
           </div>
         </div>
 
@@ -342,8 +288,11 @@ const Export = ({ projectData }) => {
         </div>
       </div>
 
+      <DailyCyclicSummary results={results} />
       {/* Grid of Export Options */}
-      <div className="grid grid-cols-3 gap-6">
+      {zipError && <p role="alert" className="text-error mb-4">{zipError}</p>}
+      {zipNotice && <p role="status" className="text-sm text-secondary mb-4">{zipNotice}</p>}
+      <div className="grid gap-6" style={{gridTemplateColumns:'repeat(auto-fit,minmax(min(100%,360px),1fr))'}}>
         {exportOptions.map((opt) => {
           const isDownloadingThis = downloading === opt.id;
           const isSuccessThis = downloadSuccess === opt.id;
@@ -382,6 +331,12 @@ const Export = ({ projectData }) => {
                   </>
                 )}
               </button>
+              {isDownloadingThis && <div className="mt-3 text-sm text-secondary" role="status" aria-live="polite">
+                <p>{exportProgress?.message || 'Working in background'}</p>
+                {exportProgress?.total>0 && <p>{exportProgress.completed} / {exportProgress.total} {exportProgress.phase==='archive' ? 'files packed' : 'items processed'}</p>}
+                <p className="text-xs mt-2">You can continue using the page. Export runs in the background.</p>
+                <button type="button" className="btn btn-outline btn-sm mt-2" onClick={()=>exportController.current?.abort()}>Cancel export</button>
+              </div>}
             </div>
           );
         })}
@@ -438,13 +393,11 @@ const Export = ({ projectData }) => {
         }
 
         .export-card {
-          transition: all 0.3s ease;
+          transition: border-color 0.3s ease, background-color 0.3s ease;
           min-height: 190px;
         }
 
         .export-card:hover {
-          transform: translateY(-2px);
-          box-shadow: var(--shadow-md);
           border-color: var(--primary-soft);
         }
         

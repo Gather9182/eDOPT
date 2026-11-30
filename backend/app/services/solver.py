@@ -1,3 +1,4 @@
+from .flat_rate import flat_rate_results
 import math
 import pulp
 import time
@@ -6,18 +7,34 @@ import numpy as np
 from ..models import OptimizationInputs, OptimizationResult, BusDiagnostic, PVConfig, BESSConfig
 from .pv_service import PVService
 from .weather_service import WeatherService
+from .charging_sites import add_site_constraints, site_results, validate_sites, simulate_site_baseline
+from .opportunity_charging import add_opportunity_variables, link_visit_charging, opportunity_results, possible_availability
+from .soc_policy import solve_soc_policy, soc_policy_results, preferred_maximum, minimum_energy, reference_policy_issues
+from .end_conditions import end_target, add_end_condition, reference_end_issues, end_condition_results
+from .charging_curve import add_charging_curve, max_curve_energy, charging_curve_results
+from .optimization_progress import report_progress, check_cancelled
+from .automatic_charging import add_automatic_charging
+from .solver_diagnostics import solver_solution_status
 
-def simulate_baseline_load(inputs: OptimizationInputs) -> np.ndarray:
+def simulate_baseline_load(inputs: OptimizationInputs, with_issues=False, minimum_soc_deviation=None):
     """
     Simulates a 'Charge on Arrival' heuristic while respecting depot constraints.
     Used for comparing optimization results against a standard greedy strategy.
     """
+    if inputs.charging_sites:
+        result = simulate_site_baseline(inputs, minimum_soc_deviation)
+        return result if with_issues else result[0]
     num_periods = len(inputs.electricity_prices)
     delta_t = inputs.time_step_minutes / 60.0
     baseline_load = np.zeros(num_periods)
     
     # Start with the same initial SoC used in the optimization
     bus_socs = [float(bus.initial_soc_kwh) for bus in inputs.buses]
+    profiles = {bus.id: [bus.initial_soc_kwh] for bus in inputs.buses}
+    issues = []
+    for i, bus in enumerate(inputs.buses):
+        if inputs.operating_min_soc_mode == 'hard' and bus_socs[i] < minimum_energy(inputs, bus) - .001:
+            issues.append(f'Bus {bus.id}: arrival reference violates the operating minimum SoC at the initial state.')
     
     for t in range(num_periods):
         current_step_grid_kw = 0.0
@@ -30,7 +47,7 @@ def simulate_baseline_load(inputs: OptimizationInputs) -> np.ndarray:
             
             # Check availability and appetite
             is_available = bus.availability[t] == 1
-            is_hungry = bus_socs[i] < (bus.max_battery_capacity_kwh - 0.1)
+            is_hungry = bus_socs[i] < (preferred_maximum(inputs, bus) - 0.1)
             
             if is_available and is_hungry:
                 # Depot constraints
@@ -40,13 +57,16 @@ def simulate_baseline_load(inputs: OptimizationInputs) -> np.ndarray:
                 if has_socket and has_grid_room:
                     # Power calculation
                     max_bus_kw = bus.max_power_kw
-                    needed_kwh = (bus.max_battery_capacity_kwh - bus_socs[i])
+                    needed_kwh = (preferred_maximum(inputs, bus) - bus_socs[i])
                     needed_kw = needed_kwh / (delta_t * bus.efficiency)
                     
-                    remaining_grid_kw = max(0.0, inputs.grid_limit_kw - current_step_grid_kw)
+                    remaining_grid_kw = max(0.0, min(inputs.grid_limit_kw, inputs.charger_capacity_kw) - current_step_grid_kw)
                     allowable_kw = min(max_bus_kw, needed_kw, remaining_grid_kw)
+                    if inputs.charging_curve.enabled:
+                        allowable_kw = min(allowable_kw, max_curve_energy(inputs, bus, bus_socs[i],
+                                           min(max_bus_kw, remaining_grid_kw), delta_t) / (delta_t * bus.efficiency))
                     
-                    if allowable_kw > 1.0:
+                    if allowable_kw > (1e-8 if inputs.charging_curve.enabled else 1.0):
                         chg_kwh = allowable_kw * delta_t * bus.efficiency
                         baseline_load[t] += allowable_kw
                         bus_socs[i] += chg_kwh
@@ -54,14 +74,27 @@ def simulate_baseline_load(inputs: OptimizationInputs) -> np.ndarray:
                         current_step_chargers += 1
             
             # Update SoC for consumption (same interval as charging)
-            bus_socs[i] = max(0.0, bus_socs[i] - trip_energy)
+            bus_socs[i] -= trip_energy
+            profiles[bus.id].append(bus_socs[i])
+            floor = minimum_energy(inputs, bus) if inputs.operating_min_soc_mode == 'hard' else 0
+            if bus_socs[i] < floor - .001:
+                issues.append(f'Bus {bus.id}: arrival reference violates the battery/operating minimum at period {t}.')
             
-    return baseline_load
+    for i, bus in enumerate(inputs.buses):
+        issues.extend(reference_end_issues(inputs, bus, bus_socs[i]))
+    issues.extend(reference_policy_issues(inputs, profiles, minimum_soc_deviation))
+    return (baseline_load, sorted(set(issues))) if with_issues else baseline_load
 
 def _validate_bus_inputs(inputs: OptimizationInputs):
+    validate_sites(inputs)
+    if inputs.daily_cyclic:
+        for bus in inputs.buses:
+            if any(visit.pause_start_min < 0 or visit.pause_end_min > 1440 for visit in bus.opportunity_visits):
+                raise ValueError(f'Route {bus.id}: Daily Cyclic does not support optional charging visits crossing midnight. Use Flexible Long-Term or configure within-day visits; no options were silently removed.')
     num_periods = len(inputs.electricity_prices)
 
     for bus in inputs.buses:
+        check_cancelled()
         if len(bus.availability) != num_periods:
             raise ValueError(
                 f"Bus {bus.id}: availability length {len(bus.availability)} "
@@ -191,14 +224,20 @@ async def run_scenario_optimization(inputs: OptimizationInputs, solver_logs: Lis
     # as requested: "if there is a bonus scenario involved additionally compare it to the 'basic' baseline optimization"
     basic_baseline_inputs = inputs.copy(deep=True)
     basic_baseline_inputs.scenario = "baseline"
-    basic_res = await run_milp_solver(basic_baseline_inputs)
+    try:
+        basic_res = await run_milp_solver(basic_baseline_inputs)
+    except RuntimeError:
+        if not inputs.charging_sites and not inputs.use_cyclic_soc and not inputs.charging_curve.enabled:
+            raise
+        basic_res = None
+        solver_logs.append('The grid-only comparison is infeasible for these locations. Solving the requested PV/BESS scenario independently.')
     
     # Now run the extended model
     solver_logs.append(f"[Solver] Routing to extended scenario solver (Scenario: {inputs.scenario}).")
     extended_res = await run_extended_milp_solver(inputs, solver_logs)
     
     # Inject the comparison metric
-    extended_res.basic_optimized_cost_eur = basic_res.total_cost_eur
+    extended_res.basic_optimized_cost_eur = basic_res.total_cost_eur if basic_res else None
     return extended_res
 
 
@@ -213,15 +252,18 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
     _validate_bus_inputs(inputs)
     
     prob = pulp.LpProblem("ExtendedDepotOptimization", pulp.LpMinimize)
+    report_progress('building_model',f'Building {inputs.scenario} model for {len(inputs.buses)} {"route" if len(inputs.buses)==1 else "routes"}.',scenario=inputs.scenario,metrics={})
     
     # --- Bus Variables --- (Same as original)
     p_vars = {} # Bus charging power
     z_vars = {} # Bus charging binary
     soc_vars = {} # Bus battery SoC
+    opportunities = add_opportunity_variables(prob, inputs)
     
     for bus in inputs.buses:
+        potential = possible_availability(bus, inputs)
         for t in range(num_periods):
-            up_bound = bus.max_power_kw if bus.availability[t] == 1 else 0.0
+            up_bound = bus.max_power_kw if potential[t] else 0.0
             p_vars[(bus.id, t)] = pulp.LpVariable(f"p_{bus.id}_{t}", lowBound=0, upBound=up_bound)
             z_vars[(bus.id, t)] = pulp.LpVariable(f"z_{bus.id}_{t}", cat="Binary")
             
@@ -238,7 +280,9 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
         solver_logs.append("[Solver] Scenario 'Baseline + BESS' active: Zeroing Photovoltaic profile.")
         pv_gen_profile = [0.0] * num_periods
     else:
-        pv_gen_profile = pv_config.profile_kwh
+        pv_gen_profile = pv_config.profile_kw if pv_config.profile_kw is not None else pv_config.profile_kwh
+        if inputs.daily_cyclic and (pv_gen_profile is None or len(pv_gen_profile)!=num_periods or any(not np.isfinite(value) or value<0 for value in pv_gen_profile)):
+            raise ValueError("Daily Cyclic requires a complete finite PV kW profile from prepared weather; no fallback profile is used.")
         if pv_gen_profile is None or len(pv_gen_profile) == 0:
             if pv_config.profile_mode == "open_meteo" and pv_config.latitude and pv_config.longitude:
                 pv_gen_profile = await PVService.get_profile(pv_config, num_periods, inputs.time_step_minutes, solver_logs)
@@ -351,18 +395,17 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
     # --- Constraints ---
     
     # 1. Bus Constraints (SoC dynamics and limits)
-    for bus in inputs.buses:
-        prob += (soc_vars[(bus.id, 0)] == bus.initial_soc_kwh)
+    for bi, bus in enumerate(inputs.buses):
+        prob += (soc_vars[(bus.id, 0)] == bus.initial_soc_kwh), f'initial_soc_b{bi}'
         for t in range(num_periods):
-            trip_energy = float(bus.trip_energy_profile_kwh[t])
+            trip_energy = float(bus.trip_energy_profile_kwh[t])+opportunities['energy'].get((bus.id,t),0)
             prob += (
                 soc_vars[(bus.id, t + 1)] == soc_vars[(bus.id, t)] 
                 + p_vars[(bus.id, t)] * delta_t * bus.efficiency - trip_energy
-            )
+            ), f'soc_balance_b{bi}_t{t}'
             prob += (p_vars[(bus.id, t)] <= bus.max_power_kw * z_vars[(bus.id, t)])
         
-        final_threshold = bus.min_final_soc_kwh + (bus.next_day_required_energy_kwh if getattr(inputs, 'use_next_day_readiness', False) else 0)
-        prob += (soc_vars[(bus.id, num_periods)] >= final_threshold)
+        add_end_condition(prob, inputs, bus, soc_vars[(bus.id, num_periods)], bi)
 
     # 2. PV Constraints
     for t in range(num_periods):
@@ -372,6 +415,8 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
     # 3. BESS Constraints
     eff_bess = bess_cfg.efficiency
     prob += (b_soc[0] == bess_cfg.initial_soc_kwh)
+    if inputs.daily_cyclic:
+        prob += b_soc[num_periods] == bess_cfg.initial_soc_kwh, "daily_bess_energy_cycle"
     for t in range(num_periods):
         # SoC dynamics
         prob += (
@@ -403,19 +448,24 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
         prob += (pv_used[t] == pv_to_bus[t] + pv_to_bess[t])
         
         # Grid Limit applies to the net import
-        prob += (grid_import[t] <= inputs.grid_limit_kw)
+        if not inputs.charging_sites:
+            prob += (grid_import[t] <= inputs.grid_limit_kw)
         
         # Socket limits (Original bus charger constraints)
-        prob += (pulp.lpSum(z_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.num_chargers)
-        prob += (total_bus_p <= inputs.charger_capacity_kw)
+        if not inputs.charging_sites:
+            prob += (pulp.lpSum(z_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.num_chargers)
+            prob += (total_bus_p <= inputs.charger_capacity_kw)
 
+    site_state = add_site_constraints(prob, inputs, p_vars, grid_import, (pv_used, b_charge, b_discharge), opportunities)
+    if site_state:
+        link_visit_charging(prob, inputs, opportunities, site_state[0], site_state[1], soc_vars)
+    curve_elapsed = add_charging_curve(prob, inputs, p_vars, soc_vars, site_state, solver_logs)
+    add_automatic_charging(prob, inputs, soc_vars, site_state, opportunities, curve_elapsed,
+                           (pv_gen_profile,pv_curtailed,b_charge,b_discharge,b_soc,bess_cfg),solver_logs)
     # --- Solve ---
-    solver = pulp.PULP_CBC_CMD(msg=0, timeLimit=180)
-    prob.solve(solver)
-    
-    status = pulp.LpStatus[prob.status]
-    if status not in {"Optimal", "Feasible"}:
-        raise RuntimeError(f"Scenario optimization ended with status: {status}")
+    minimum_soc_deviation = solve_soc_policy(prob, inputs, soc_vars, solver_logs)
+    solver_status = solver_solution_status(prob)
+    report_progress('processing_results','Building charging schedules and reference comparison.',metrics={})
 
     # --- Extract Results ---
     schedules = {}
@@ -469,27 +519,28 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
     total_energy_kwh = sum(import_prof) * delta_t
     
     # Baseline comparison (Charge on arrival)
-    baseline_load = simulate_baseline_load(inputs)
+    baseline_load, baseline_issues = simulate_baseline_load(inputs, with_issues=True, minimum_soc_deviation=minimum_soc_deviation)
     baseline_cost = sum(baseline_load[t] * (inputs.electricity_prices[t] / 1000.0) * delta_t for t in range(num_periods))
 
     # Diagnostics (Simplified reuse)
+    visit_results = opportunity_results(inputs, opportunities, site_state[1]) if site_state else {}
     bus_diagnostics = []
     for bus in inputs.buses:
         final_soc = soc_profiles[bus.id][-1]
         min_reached = min(soc_profiles[bus.id])
         charged_to_bat = sum(schedules[bus.id][t] * delta_t * bus.efficiency for t in range(num_periods))
         
-        final_threshold = bus.min_final_soc_kwh + (bus.next_day_required_energy_kwh if getattr(inputs, 'use_next_day_readiness', False) else 0)
+        final_threshold = end_target(inputs, bus)
         
         if charged_to_bat < 0.1:
             reason = "No charging required: Initial SoC sufficient for all trips."
-            status = "healthy"
+            diag_status = "healthy"
         elif final_soc < final_threshold - 0.5:
             reason = "Constraint Violation: Insufficient time/power to meet readiness buffer."
-            status = "critical"
+            diag_status = "critical"
         else:
             reason = "Charging requirement fully met (Optimized)."
-            status = "healthy" if min_reached > 20 else "warning"
+            diag_status = "healthy" if min_reached > 20 else "warning"
 
         bus_diagnostics.append(BusDiagnostic(
             id=bus.id,
@@ -497,24 +548,44 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
             initial_soc_kwh=bus.initial_soc_kwh,
             final_soc_kwh=final_soc,
             min_soc_reached_kwh=min_reached,
-            total_trip_energy_kwh=sum(bus.trip_energy_profile_kwh),
+            total_trip_energy_kwh=sum(bus.trip_energy_profile_kwh)+sum(visit_results.get('additional_trip_energy_profiles',{}).get(bus.id,[])),
             total_charged_energy_kwh=charged_to_bat,
             is_charged=charged_to_bat > 0.1,
-            status_flag=status,
-            diagnostic_reason=reason
+            status_flag=diag_status,
+            diagnostic_reason=reason, target_initial_soc_kwh=bus.initial_soc_kwh,
+            target_min_final_soc_kwh=end_target(inputs, bus),
+            next_day_required_energy_kwh=bus.next_day_required_energy_kwh if inputs.use_next_day_readiness else 0
         ))
 
+    if inputs.daily_cyclic:
+        # Thermal state is explicitly outside the independent-day model. Do not
+        # export a reset/illustrative thermal trajectory as a continuous history.
+        ambient_temp_prof=[];cell_temp_prof=[]
+        cap_factor_prof=[1.0]*num_periods
+        max_usable_cap_prof=[bess_cfg.capacity_kwh]*num_periods
     return OptimizationResult(
+        weather_evidence=inputs.weather_evidence,
+        bess_cycle=dict(enabled=True,initial_energy_kwh=b_soc_prof[0],final_energy_kwh=b_soc_prof[-1],
+            target_energy_kwh=bess_cfg.initial_soc_kwh,tolerance_kwh=.001,compliant=abs(b_soc_prof[-1]-bess_cfg.initial_soc_kwh)<=.001,
+            scope='Independent daily storage cycle; no energy transfer between dates.') if inputs.daily_cyclic and inputs.scenario in ('bess','pv_bess') else {},
+        **flat_rate_results(inputs,baseline_load,total_cost,baseline_issues),
+        soc_policy=soc_policy_results(inputs, soc_profiles, minimum_soc_deviation),
+        end_condition=end_condition_results(inputs, soc_profiles),
+        **visit_results,
+        **site_results(inputs, site_state),
+        baseline_feasible=not baseline_issues,
+        baseline_issues=baseline_issues,
         scenario=inputs.scenario,
-        total_cost_eur=round(float(total_cost), 2),
-        total_energy_mwh=round(float(total_energy_kwh) / 1000.0, 3),
+        total_cost_eur=round(float(total_cost), 6),
+        total_energy_mwh=round(float(total_energy_kwh) / 1000.0, 6),
         peak_load_kw=round(float(np.max(import_prof)), 2),
         schedules=schedules,
         soc_profiles=soc_profiles,
-        aggregated_load_profile=[round(x, 1) for x in aggregated_load],
+        charging_curve=charging_curve_results(inputs),
+        aggregated_load_profile=[round(x, 4) for x in aggregated_load],
         grid_import_profile=import_prof,
         baseline_aggregated_load_profile=[round(x, 1) for x in baseline_load.tolist()],
-        baseline_cost_eur=round(float(baseline_cost), 2),
+        baseline_cost_eur=round(float(baseline_cost), 6),
         pv_yield_profile=pv_y_prof,
         pv_used_profile=pv_u_prof,
         pv_curtailed_profile=pv_c_prof,
@@ -533,8 +604,8 @@ async def run_extended_milp_solver(inputs: OptimizationInputs, solver_logs: List
         electricity_prices=inputs.electricity_prices,
         market_prices=inputs.market_prices,
         bus_diagnostics=bus_diagnostics,
-        optimization_gap=0.0,
-        status=f"Scenario {inputs.scenario} solved ({status})",
+        optimization_gap=0.0 if solver_status=='Optimal' else None,
+        status=f"{solver_status} (Scenario {inputs.scenario})",
         ambient_temperature_profile_c=ambient_temp_prof,
         bess_cell_temperature_profile_c=cell_temp_prof,
         bess_capacity_factor_profile=cap_factor_prof,
@@ -553,13 +624,16 @@ async def run_milp_solver(inputs: OptimizationInputs, solver_logs: List[str] = N
     _validate_bus_inputs(inputs)
 
     prob = pulp.LpProblem("BusDepotChargingOptimization", pulp.LpMinimize)
+    report_progress('building_model',f'Building baseline model for {len(inputs.buses)} {"route" if len(inputs.buses)==1 else "routes"}.',scenario='baseline',metrics={})
+    opportunities = add_opportunity_variables(prob, inputs)
     p_vars = {}
     z_vars = {}
     soc_vars = {}
 
     for bus in inputs.buses:
+        potential = possible_availability(bus, inputs)
         for t in range(num_periods):
-            up_bound = bus.max_power_kw if bus.availability[t] == 1 else 0.0
+            up_bound = bus.max_power_kw if potential[t] else 0.0
             p_vars[(bus.id, t)] = pulp.LpVariable(f"p_{bus.id}_{t}", lowBound=0, upBound=up_bound)
             z_vars[(bus.id, t)] = pulp.LpVariable(f"z_{bus.id}_{t}", cat="Binary")
         for t in range(num_periods + 1):
@@ -567,30 +641,32 @@ async def run_milp_solver(inputs: OptimizationInputs, solver_logs: List[str] = N
 
     prob += pulp.lpSum(p_vars[(bus.id, t)] * (inputs.electricity_prices[t] / 1000.0) * delta_t for bus in inputs.buses for t in range(num_periods))
 
-    for bus in inputs.buses:
-        prob += (soc_vars[(bus.id, 0)] == bus.initial_soc_kwh)
+    for bi, bus in enumerate(inputs.buses):
+        prob += (soc_vars[(bus.id, 0)] == bus.initial_soc_kwh), f'initial_soc_b{bi}'
         for t in range(num_periods):
-            trip_energy = float(bus.trip_energy_profile_kwh[t])
-            prob += (soc_vars[(bus.id, t + 1)] == soc_vars[(bus.id, t)] + p_vars[(bus.id, t)] * delta_t * bus.efficiency - trip_energy)
+            trip_energy = float(bus.trip_energy_profile_kwh[t])+opportunities['energy'].get((bus.id,t),0)
+            prob += (soc_vars[(bus.id, t + 1)] == soc_vars[(bus.id, t)] + p_vars[(bus.id, t)] * delta_t * bus.efficiency - trip_energy), f'soc_balance_b{bi}_t{t}'
             prob += (p_vars[(bus.id, t)] <= bus.max_power_kw * z_vars[(bus.id, t)])
-        final_threshold = bus.min_final_soc_kwh
-        if getattr(inputs, 'use_next_day_readiness', False):
-            final_threshold += bus.next_day_required_energy_kwh
-        prob += (soc_vars[(bus.id, num_periods)] >= final_threshold)
+        add_end_condition(prob, inputs, bus, soc_vars[(bus.id, num_periods)], bi)
 
     for t in range(num_periods):
-        prob += (pulp.lpSum(p_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.grid_limit_kw)
-        prob += (pulp.lpSum(z_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.num_chargers)
-        prob += (pulp.lpSum(p_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.charger_capacity_kw)
+        if not inputs.charging_sites:
+            prob += (pulp.lpSum(p_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.grid_limit_kw), f'global_grid_t{t}'
+            prob += (pulp.lpSum(z_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.num_chargers)
+            prob += (pulp.lpSum(p_vars[(bus.id, t)] for bus in inputs.buses) <= inputs.charger_capacity_kw), f'global_charging_t{t}'
 
-    solver = pulp.PULP_CBC_CMD(msg=0, timeLimit=180)
-    prob.solve(solver)
-    status = pulp.LpStatus[prob.status]
-    if status not in {"Optimal", "Feasible"}:
-        raise RuntimeError(f"Optimization ended with status: {status}")
+    site_state = add_site_constraints(prob, inputs, p_vars, opportunities=opportunities)
+    if site_state:
+        link_visit_charging(prob, inputs, opportunities, site_state[0], site_state[1], soc_vars)
+    curve_elapsed = add_charging_curve(prob, inputs, p_vars, soc_vars, site_state, solver_logs)
+    add_automatic_charging(prob, inputs, soc_vars, site_state, opportunities, curve_elapsed,logs=solver_logs)
+    minimum_soc_deviation = solve_soc_policy(prob, inputs, soc_vars, solver_logs)
+    status = solver_solution_status(prob)
+    report_progress('processing_results','Building charging schedules and reference comparison.',metrics={})
 
     schedules = {}
     soc_profiles = {}
+    visit_results = opportunity_results(inputs, opportunities, site_state[1]) if site_state else {}
     bus_diagnostics = []
     aggregated_profile = np.zeros(num_periods)
     for bus in inputs.buses:
@@ -601,10 +677,10 @@ async def run_milp_solver(inputs: OptimizationInputs, solver_logs: List[str] = N
         for t in range(num_periods): aggregated_profile[t] += bus_sch[t]
         
         # Enhanced Diagnostics logic
-        total_trip_energy = sum(bus.trip_energy_profile_kwh)
+        total_trip_energy = sum(bus.trip_energy_profile_kwh)+sum(visit_results.get('additional_trip_energy_profiles',{}).get(bus.id,[]))
         charged_en = sum(bus_sch[t] * delta_t * bus.efficiency for t in range(num_periods))
         min_soc = min(bus_soc)
-        final_threshold = bus.min_final_soc_kwh + (bus.next_day_required_energy_kwh if getattr(inputs, 'use_next_day_readiness', False) else 0)
+        final_threshold = end_target(inputs, bus)
         
         if charged_en < 0.1:
             reason = "No charging required: Initial SoC sufficient for all trips."
@@ -620,33 +696,44 @@ async def run_milp_solver(inputs: OptimizationInputs, solver_logs: List[str] = N
             id=bus.id, capacity_kwh=bus.max_battery_capacity_kwh, initial_soc_kwh=bus.initial_soc_kwh,
             final_soc_kwh=bus_soc[-1], min_soc_reached_kwh=min_soc, total_trip_energy_kwh=total_trip_energy,
             total_charged_energy_kwh=charged_en, is_charged=charged_en > 0.1, status_flag=diag_status,
-            diagnostic_reason=reason
+            diagnostic_reason=reason, target_initial_soc_kwh=bus.initial_soc_kwh,
+            target_min_final_soc_kwh=end_target(inputs, bus),
+            next_day_required_energy_kwh=bus.next_day_required_energy_kwh if inputs.use_next_day_readiness else 0
         ))
 
     total_energy_kwh = np.sum(aggregated_profile) * delta_t
     total_cost_eur = np.sum(aggregated_profile * np.array(inputs.electricity_prices) * delta_t / 1000.0)
     
     # Baseline comparison (Charge on arrival) - Now respecting constraints
-    baseline_load = simulate_baseline_load(inputs)
+    baseline_load, baseline_issues = simulate_baseline_load(inputs, with_issues=True, minimum_soc_deviation=minimum_soc_deviation)
     baseline_cost = np.sum(baseline_load * np.array(inputs.electricity_prices) * delta_t / 1000.0)
 
     return OptimizationResult(
+        weather_evidence=inputs.weather_evidence,
+        **flat_rate_results(inputs,baseline_load,total_cost_eur,baseline_issues),
+        soc_policy=soc_policy_results(inputs, soc_profiles, minimum_soc_deviation),
+        end_condition=end_condition_results(inputs, soc_profiles),
+        **visit_results,
+        **site_results(inputs, site_state),
+        baseline_feasible=not baseline_issues,
+        baseline_issues=baseline_issues,
         scenario=inputs.scenario,
-        total_cost_eur=round(float(total_cost_eur), 2),
-        total_energy_mwh=round(float(total_energy_kwh) / 1000.0, 3),
+        total_cost_eur=round(float(total_cost_eur), 6),
+        total_energy_mwh=round(float(total_energy_kwh) / 1000.0, 6),
         peak_load_kw=round(float(np.max(aggregated_profile)), 2),
         schedules=schedules,
         soc_profiles=soc_profiles,
-        aggregated_load_profile=[round(x, 1) for x in aggregated_profile.tolist()],
-        grid_import_profile=[round(x, 1) for x in aggregated_profile.tolist()],
+        charging_curve=charging_curve_results(inputs),
+        aggregated_load_profile=[round(x, 4) for x in aggregated_profile.tolist()],
+        grid_import_profile=[round(x, 4) for x in aggregated_profile.tolist()],
         baseline_aggregated_load_profile=[round(x, 1) for x in baseline_load.tolist()],
-        baseline_cost_eur=round(float(baseline_cost), 2),
+        baseline_cost_eur=round(float(baseline_cost), 6),
         electricity_prices=inputs.electricity_prices,
         market_prices=inputs.market_prices,
         bus_diagnostics=bus_diagnostics,
         pv_to_bus_profile=[0.0] * num_periods,
         bess_to_bus_profile=[0.0] * num_periods,
         grid_to_bus_profile=[round(x, 4) for x in aggregated_profile.tolist()],
-        optimization_gap=0.0,
+        optimization_gap=0.0 if status=='Optimal' else None,
         status=f"{status} (Baseline Optimized)"
     )

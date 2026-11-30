@@ -5,6 +5,81 @@ import datetime as dt
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 import pytz
+import math
+from .historical_price_store import PriceDataError
+
+
+def historical_day_bounds(date_str):
+    day = dt.date.fromisoformat(date_str)
+    zone = pytz.timezone('Europe/Vienna')
+    start = zone.localize(dt.datetime.combine(day,dt.time())).astimezone(dt.timezone.utc)
+    end = zone.localize(dt.datetime.combine(day+dt.timedelta(days=1),dt.time())).astimezone(dt.timezone.utc)
+    return start,end
+
+
+def historical_day_grid(date_str, resolution_min=15):
+    if resolution_min < 1 or 1440 % resolution_min:
+        raise ValueError('Historical comparison resolution must divide 1440 minutes exactly.')
+    start,end = historical_day_bounds(date_str)
+    if end-start != dt.timedelta(hours=24):
+        raise ValueError(f'{date_str}: daylight-saving transition days (23/25 hours) are not supported by Daily Cyclic. No artificial 24-hour prices were generated.')
+    return start,end
+
+
+def historical_calendar(start_date,end_date,resolution_min=15):
+    first,last = dt.date.fromisoformat(start_date),dt.date.fromisoformat(end_date)
+    if last < first or (last-first).days > 3660:
+        raise ValueError('Choose an ordered date range of at most 3661 days.')
+    dates = [(first+dt.timedelta(days=i)).isoformat() for i in range((last-first).days+1)]
+    # A calendar range is valid even if an individual date cannot be modelled.
+    # Day-specific price errors belong to that day's record, not to Run Check.
+    if resolution_min < 1 or 1440 % resolution_min:
+        raise ValueError('Historical comparison resolution must divide 1440 minutes exactly.')
+    return dates
+
+
+def historical_calendar_exclusions(dates):
+    exclusions=[]
+    for date in dates:
+        start,end=historical_day_bounds(date)
+        hours=int((end-start).total_seconds()/3600)
+        if hours != 24:
+            exclusions.append(dict(date=date,code='DST_DAY_SKIPPED',local_day_hours=hours,
+                reason=f'Daylight-saving transition ({hours}-hour local day in Europe/Vienna). Excluded from the 24-hour Daily Cyclic model and all totals; no replacement prices or results are generated.'))
+    return exclusions
+
+
+def map_strict_historical_day(date_str,resolution_min,raw_prices):
+    start,end = historical_day_grid(date_str,resolution_min)
+    intervals = []
+    for entry in raw_prices:
+        left,right = entry['timestamp_utc'],entry.get('end_timestamp_utc')
+        price = float(entry['price_eur_mwh'])
+        if not right or not left.tzinfo or not right.tzinfo or right <= left or not math.isfinite(price):
+            raise ValueError(f'{date_str}: invalid historical source interval or price.')
+        left,right = left.astimezone(dt.timezone.utc),right.astimezone(dt.timezone.utc)
+        if right > start and left < end:
+            intervals.append((max(left,start),min(right,end),price))
+    intervals.sort(key=lambda item:item[0])
+    cursor = start
+    for left,right,_ in intervals:
+        if left != cursor:
+            raise ValueError(f'{date_str}: historical price gap, duplicate or overlapping interval at {cursor.isoformat()}. No fallback prices were used.')
+        cursor = right
+    if cursor != end:
+        raise ValueError(f'{date_str}: historical prices do not cover the complete local day. No fallback prices were used.')
+    prices,timestamps = [],[]
+    step = dt.timedelta(minutes=resolution_min)
+    zone = pytz.timezone('Europe/Vienna')
+    for i in range(1440//resolution_min):
+        left = start+i*step
+        right = left+step
+        price = sum(value*(min(right,b)-max(left,a)).total_seconds() for a,b,value in intervals if a < right and b > left)/step.total_seconds()
+        prices.append(price)
+        timestamps.append(left.astimezone(zone).isoformat())
+    return dict(date=date_str,timezone='Europe/Vienna',resolution_min=resolution_min,
+                timestamps=timestamps,market_prices=prices,source='; '.join(sorted({row.get('provenance',{}).get('attribution','Unspecified historical source') for row in raw_prices})),coverage='complete',
+                source_intervals=[dict(start_utc=a.isoformat(),end_utc=b.isoformat(),price_eur_mwh=p) for a,b,p in intervals])
 
 class PriceProvider(ABC):
     @abstractmethod
@@ -49,12 +124,18 @@ class AWattarProvider(PriceProvider):
                         for item in data.get("data", []):
                             results.append({
                                 "timestamp_utc": dt.datetime.fromtimestamp(item["start_timestamp"] / 1000, tz=dt.timezone.utc),
+                                "end_timestamp_utc": dt.datetime.fromtimestamp(item["end_timestamp"] / 1000, tz=dt.timezone.utc),
                                 "price_eur_mwh": float(item["marketprice"])
                             })
                     else:
-                        print(f"aWATTar Error: Status {response.status_code} for chunk starting {chunk_start}")
-                except Exception as e:
-                    print(f"Chunk fetch error for {chunk_start}: {e}")
+                        raise PriceDataError('HTTP_429' if response.status_code==429 else 'UPSTREAM_UNAVAILABLE',f'aWATTar returned HTTP {response.status_code}; Retry-After: {response.headers.get("Retry-After")}. No other source was selected.')
+                except httpx.TimeoutException as error:
+                    raise PriceDataError('UPSTREAM_TIMEOUT','aWATTar request timed out. No other source was selected.') from error
+                except httpx.RequestError as error:
+                    raise PriceDataError('UPSTREAM_UNAVAILABLE',f'aWATTar request failed: {error}') from error
+                except (KeyError,TypeError,ValueError) as error:
+                    if isinstance(error,PriceDataError):raise
+                    raise PriceDataError('INVALID_RESPONSE','aWATTar returned invalid price data.') from error
                     
                 processed_hours += current_chunk_hours
         
@@ -76,6 +157,11 @@ class PriceService:
     def __init__(self, provider: PriceProvider = AWattarProvider()):
         self.provider = provider
         self.local_tz = pytz.timezone("Europe/Vienna")
+
+    async def get_strict_historical_day(self,date_str,resolution_min=15):
+        historical_day_grid(date_str,resolution_min)
+        raw = await self.provider.fetch_prices(date_str,24)
+        return map_strict_historical_day(date_str,resolution_min,raw)
 
     async def get_prices_for_optimization(
         self, 
